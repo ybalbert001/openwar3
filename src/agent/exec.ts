@@ -743,8 +743,11 @@ export class AgentDriver {
     return { name: d.name, kind, food: d.foodUsed, gold: d.goldCost, lumber: d.lumberCost };
   }
 
-  /** Everything this race makes — what `want` may name. */
+  /** Everything this race makes — what `want` may name. Asked for once per connection, so it
+   *  also forgets which other names were sent: an agent_engine that was restarted mid-match
+   *  has to be told the enemy's unit names again. */
   catalog(): Record<string, CatalogEntry> {
+    this.named.clear();
     const out: Record<string, CatalogEntry> = {};
     const race = this.ai.race;
     for (const d of this.p.host.registry.byRace(race)) {
