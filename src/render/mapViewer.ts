@@ -16975,6 +16975,24 @@ export class MapViewerScene {
     }
   }
 
+  /**
+   * The WC3 agent's summons (src/agent/, design.md §1) — OURS, not Warcraft III's. The adjutant
+   * is summoned at the ALTAR, so the altar's card wears the button, in the last free cell so it
+   * never takes a hero's. `RtsController.agentButton` answers null when no adjutant is attached
+   * to the match, which is every match that did not ask for one.
+   */
+  private pushAgentButton(sel: SelectionInfo, out: CommandButton[]): void {
+    const b = this.rts?.agentButton?.(sel.id);
+    if (!b) return;
+    const taken = new Set(out.map((o) => `${o.col},${o.row}`));
+    let slot = 11;
+    while (slot > 0 && taken.has(`${slot % 4},${Math.floor(slot / 4)}`)) slot--;
+    out.push(this.cmd({
+      id: "agent:summon", icon: this.blpIcon(b.icon), name: b.name, hotkey: b.hotkey, tip: b.name, desc: b.desc,
+      col: slot % 4, row: Math.floor(slot / 4), disabled: b.disabled,
+    }));
+  }
+
   /** Upgrades this building can research (`Researches`). The button shows the NEXT level:
    *  a Blacksmith that has Iron Forged Swords offers Steel, with its own name, icon, cost
    *  and prerequisite (a Keep). Once every level is in, the button drops off the card — and
@@ -17611,6 +17629,7 @@ export class MapViewerScene {
       this.pushTrainButtons(sel, out, reserved); // units it trains / sells (Barracks, Tavern, Merc Camp)
       this.pushResearchButtons(sel, out); // upgrades it researches (Blacksmith, Lumber Mill…)
       this.pushBuildingUpgradeButtons(sel, out); // what it can become (Town Hall → Keep)
+      this.pushAgentButton(sel, out); // the WC3 agent's summons, on the altar (src/agent/)
 
       const su = world.units.get(sel.id);
       // The ATTACK command. An armed building is told what to shoot exactly as a unit is —
@@ -18571,6 +18590,10 @@ export class MapViewerScene {
     if (id === "standdown") {
       const sel = this.rts.selectedInfo();
       if (sel) this.rts.execute(this.localPlayer, { c: "standdown", buildingId: sel.id });
+      return;
+    }
+    if (id === "agent:summon") {
+      this.rts.agentSummon?.(); // the WC3 agent's summons (`pushAgentButton`)
       return;
     }
     if (id.startsWith("train:")) {

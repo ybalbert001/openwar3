@@ -1929,6 +1929,23 @@ export class RtsController {
     return { sim: this.sim, registry: this.registry, abilities: this.abilities, items: this.items, upgrades: this.upgrades, tech: this.tech };
   }
 
+  // ---- The WC3 agent (src/agent/, design.md) — OURS, not Warcraft III's -------------------
+  /** The adjutant's gate on the LOCAL player's own hands: once it is summoned, an order the
+   *  player gives to anything but the hero is refused (design.md §1). Null = no agent. Its own
+   *  orders come from the seat driver, inside the AI phase, and are never asked. */
+  agentGate: ((cmd: Command) => boolean) | null = null;
+  /** Every chat line the authority delivered, for the adjutant to read the player's words. */
+  agentHeard: ((line: ChatLine) => void) | null = null;
+  /** The summons, as a button on the ALTAR's card (design.md §1: "agent 由祭坛召唤"): what to
+   *  draw for this building, or null — not an altar of ours, or the adjutant is already there. */
+  agentButton: ((unitId: number) => { name: string; hotkey: string; desc: string; icon: string; disabled: boolean } | null) | null = null;
+  /** …and its click. */
+  agentSummon: (() => void) | null = null;
+  /** What the adjutant is handed: the AI host a computer seat gets, and where each seat starts. */
+  agentParts(): { host: PlusHost | null; localPlayer: number; starts: ReadonlyArray<{ player: number; x: number; y: number }>; seed: number } {
+    return { host: this.plusHost, localPlayer: this.localPlayer, starts: this.meleeStarts, seed: this.meleeSeed };
+  }
+
   /**
    * Has this seat been REMOVED from the match — `RemovePlayer`, defeated or left? Answered by
    * the presentation side, which is where the script's `playerGameOver` hook lands. A leaver
@@ -10928,6 +10945,7 @@ export class RtsController {
    * on — `deliverChat` is not reached on a frozen client.
    */
   heardChat(line: ChatLine, heard: readonly number[]): void {
+    this.agentHeard?.(line);
     this.computerPlus?.heard(line, heard);
     this.candyWar?.heard(line, heard);
     this.warChasers?.heard(line, heard);
@@ -11872,6 +11890,9 @@ export class RtsController {
       // that well) have no queued form to wait in, so the channeller simply sits them out.
       else return false;
     }
+    // The WC3 agent's gate (design.md §1): with the adjutant summoned, the player's own hands
+    // reach the hero only. The adjutant orders from the seat driver, in the AI phase.
+    if (player === this.localPlayer && !this.inAiPhase && this.agentGate && !this.agentGate(cmd)) return false;
     if (player === this.localPlayer) this.onLocalCommand?.(cmd);
     const applied = this.authority.execute(player, cmd);
     // On a CLIENT, forward the local player's accepted commands to the host's authoritative

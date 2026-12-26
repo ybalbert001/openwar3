@@ -47,6 +47,9 @@ export function registerGameSaveClasses(): void {
     // a look or a clip waiting for a body that is still loading — the looks are carried by the
     // scene's half of the save instead (`captureLooks`), and re-worn on the bodies of the load
     "pendingLook", "pendingAnim", "pendingAnimQueue",
+    // the WC3 agent (src/agent/): the adjutant is wiring to a process outside the page, never
+    // part of a save — a loaded match starts with nobody summoned
+    "seatDriver", "agentGate", "agentHeard", "agentButton", "agentSummon",
   ]);
 }
 

@@ -86,6 +86,10 @@ export interface PlusCtx {
    *  expansion, on `clock`'s scale (-1 or absent = never) — `ComputerPlusAi.expandOnWin`. What
    *  `expand` reads as "now is the time". */
   readonly wonAt?: number;
+  /** The WC3 agent's (src/agent/, design.md): rows the adjutant was TOLD to make, written into
+   *  the ladder right under the altar — above the barracks and everything the plan itself wants,
+   *  so what the player asked for is what the gold goes to first. Computer+ never sets it. */
+  readonly agentRows?: (ai: AiPlayer) => void;
   /** A unit type's food cost. */
   foodOf(id: string): number;
   /** A unit type's whole row — what `counterScore` reads its attack type and weapons off. */
@@ -452,6 +456,7 @@ export function buildPlan(c: PlusCtx): void {
   // it — the hero is the single biggest thing in the first five minutes of a melee game, and
   // `army(CORE_ARMY_FOOD)` two rows down is what stops that becoming "no army at all".
   altar(c);
+  c.agentRows?.(ai);
   firstHero(c);
   barracks(c);
   // …and AT TIER 2, THE SECOND HERO — straight after the opening's own three rows, once the army

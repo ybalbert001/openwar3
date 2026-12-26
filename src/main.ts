@@ -3,6 +3,7 @@ import "./platform/android";
 import "./render/frameCap"; // first: the desktop app's 300 fps cap patches requestAnimationFrame
 // …or, in a HEADLESS instance (a hidden window of the test tool), a timer replaces it outright.
 import "./headless/pump";
+import { bootAgent } from "./agent/boot";
 // The shared UI kit (packages/ui) first, so the game's own sheet can lay its pieces out.
 import "@openwar3/ui/fonts.css";
 import "@openwar3/ui/ui.css";
@@ -2069,3 +2070,7 @@ if (!webgl.ok) {
   voicePreroll: voicePrerollState,
   voiceHear,
 };
+
+// The WC3 agent (src/agent/, design.md): attaches an adjutant to the match when `?agent` (or
+// the `ow3.agent` setting) asks for one, and does nothing at all otherwise.
+bootAgent();
