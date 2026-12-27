@@ -14,7 +14,7 @@ import {
   CLASSES, PICKS, VERBS,
   type AgentState, type CatalogEntry, type Intents, type Place, type Selector, type UnitClass, type UnitView, type Verb,
 } from "./protocol";
-import { buildPlaces, nearestPlace } from "./places";
+import { buildPlaces } from "./places";
 
 // The WC3 agent's EXECUTION ENGINE (design.md §2) — OURS, nothing here is Warcraft III's.
 //
@@ -54,10 +54,16 @@ const ARRIVE_DIST = 500;
 const HARASS_RETREAT = 0.35;
 /** A unit holding an order is not re-ordered inside this many game seconds. */
 const REISSUE_SECS = 3;
+/** How far from a hall of ours a unit still counts as "at the base" — the radius the AI reads
+ *  a town as (`TOWN_RADIUS`, ai/aiPlayer.ts). World units. */
+const BASE_RADIUS = 1600;
 /** The base counts as safe again this long after the last enemy was seen in it. */
 const THREAT_CLEAR_SECS = 8;
-/** Most notes kept for the next `state`. */
-const NOTES_MAX = 8;
+// What happens to an intent — refused, cut short, a squad pulled home hurt — is told to the
+// PLAYER, on the panel, and never to the model: the model's context holds the state of the match
+// and the player's words, not the execution engine's commentary (design.md §3, §4). Where such
+// a thing is a FACT about the standing intents (a request waiting on its requirements, a squad
+// this engine sent home) it is part of the state the model reads.
 
 interface SquadOrder {
   verb: Verb;
@@ -71,6 +77,10 @@ export interface DriverParts {
   seed: number;
   /** A line for the player (the overlay): the adjutant's own, or the player's echoed back. */
   show(text: string, who?: "agent" | "player"): void;
+  /** The food line as the player's resource bar shows it. Not `AiPlayer.foodUsed`, which also
+   *  counts every job waiting in a queue — the build plan's own reservation: a state read off
+   *  it said 13/11 and the model told the player they were over their food. */
+  food(): { used: number; made: number };
   /** The adjutant's BODY: which unit type it wears, and how one is put on the map. */
   adjutantType: string;
   spawn(typeId: string, x: number, y: number, owner: number): Promise<number | null>;
@@ -87,7 +97,8 @@ export class AgentDriver {
   private readonly squadOf = new Map<number, number>();
   private readonly orders = new Map<number, SquadOrder>();
   private readonly focus = new Map<number, Selector>();
-  private notes: string[] = [];
+  /** Squads this engine pulled home hurt from a harass, until they are given another order. */
+  private readonly sentHome = new Set<number>();
   private said: Array<{ t: number; text: string }> = [];
   private readonly issued = new Map<number, { key: string; t: number }>();
   private readonly ai: AiPlayer;
@@ -104,7 +115,6 @@ export class AgentDriver {
   private threatSeen = -Infinity;
   private underAttack = false;
   private heroDown = false;
-  private readonly unmetNoted = new Set<string>();
   /** Type ids the agent_engine has been told the name of. */
   private readonly named = new Set<string>();
 
@@ -218,28 +228,46 @@ export class AgentDriver {
       this.agentRows(ai);
     }
     ai.runBuildLoop();
-    // The base under attack, and the all-clear: the two things the model may act on by itself.
-    // A creep asleep at a camp the map put beside the base is not an attack (the plan above
-    // keeps Computer+'s plain reading, which its tower rows were tuned on).
-    ai.ignoresRestingCreeps = true;
-    const threat = ai.townThreat();
-    ai.ignoresRestingCreeps = false;
+    // The base under attack, and the all-clear, said to the PLAYER: with no order of theirs the
+    // adjutant does not pull the army home (design.md §1), so they have to be told. The model
+    // is not told this conclusion; it reads the enemies at the base in the state.
+    const threat = this.baseAttacker();
     if (threat) {
       if (!this.underAttack || this.clock - this.threatNoted > 20) {
         this.threatNoted = this.clock;
-        const text = `基地遭到攻击（${this.def(threat.typeId)?.name ?? threat.typeId}）`;
-        this.note(text);
-        // …and straight to the player: with their own order standing, the model is not allowed
-        // to pull the army home by itself (agent_engine `autonomy_only`), so they must be told.
-        this.p.show(`⚠ ${text}`);
+        this.p.show(`⚠ 基地遭到攻击（${this.def(threat.typeId)?.name ?? threat.typeId}）`);
       }
       this.underAttack = true;
       this.threatSeen = this.clock;
     } else if (this.underAttack && this.clock - this.threatSeen > THREAT_CLEAR_SECS) {
       this.underAttack = false;
-      this.note("基地威胁解除");
       this.p.show("基地威胁解除");
     }
+  }
+
+  /**
+   * Is the base BEING ATTACKED — and by whom? A hostile unit that has one of our units or
+   * buildings as its target, where that target stands inside the radius of one of our halls.
+   *
+   * Not `AiPlayer.townThreat`, which answers a different question ("is anything hostile near a
+   * town?") and was wrong for this one three ways, each seen in a match on Echo Isles: a
+   * Footman walking past the edge of the radius with no target was "an attack"; so was the creep
+   * camp asleep at the natural expansion, for the rest of the match, from the moment the build
+   * plan named that mine a town; and so was our own army clearing that camp. What the player is
+   * told, and what the model is allowed to pull the army home for, has to be an attack.
+   */
+  private baseAttacker(): SimUnit | null {
+    const halls = this.halls();
+    let best: SimUnit | null = null;
+    for (const u of this.world.units.values()) {
+      if (u.hp <= 0 || u.owner === this.p.player || u.building) continue;
+      if (!hostileToPlayer(this.p.host, this.p.player, u)) continue;
+      const t = this.attackTarget(u);
+      if (!t || t.owner !== this.p.player) continue;
+      if (!halls.some((h) => Math.hypot(t.x - h.x, t.y - h.y) <= BASE_RADIUS)) continue;
+      if (!best || u.id < best.id) best = u;
+    }
+    return best;
   }
 
   private ctx(): PlusCtx {
@@ -271,14 +299,8 @@ export class AgentDriver {
       const def = this.def(id);
       if (!def || n <= 0) continue;
       if (def.isHero) continue;
-      if (!ai.makeable(id) || !ai.techMeets(id)) {
-        if (!this.unmetNoted.has(id)) {
-          this.unmetNoted.add(id);
-          this.note(`W ${id}: 前置条件还没满足，满足后会自动开造`);
-        }
-        continue;
-      }
-      this.unmetNoted.delete(id);
+      // Waiting on its requirements: it starts by itself when they are met (`state().wantBlocked`).
+      if (!ai.makeable(id) || !ai.techMeets(id)) continue;
       ai.setBuildUnit(n, id);
     }
   }
@@ -436,7 +458,8 @@ export class AgentDriver {
       if (hp < HARASS_RETREAT) {
         order = { verb: "retreat", place: "home" };
         this.orders.set(squad, order);
-        this.note(`${squad}队骚扰时残血，已撤回 home`);
+        this.sentHome.add(squad);
+        this.p.show(`${squad}队骚扰时残血，已撤回基地`);
       }
     }
 
@@ -505,14 +528,15 @@ export class AgentDriver {
   // ======================================================================================
 
   /** Take the agent_engine's intents. Each part is checked on its own: what cannot be carried
-   *  out is refused WITH A REASON, which the model reads back in the next state — the
-   *  execution engine's half of "the target does not exist" (design.md §2, §5). */
+   *  out is refused with a reason, which is shown to the PLAYER and handed back in the `ack`
+   *  for the log — the execution engine's half of "the target does not exist" (design.md §2,
+   *  §5). The model is not told: it is not asked again about an instruction it got wrong. */
   apply(intents: Intents): { applied: string[]; rejected: string[] } {
     const applied: string[] = [];
     const rejected: string[] = [];
     const bad = (what: string, why: string): void => {
       rejected.push(`${what}: ${why}`);
-      this.note(`拒绝 ${what}：${why}`);
+      this.p.show(`没做成 ${what}：${why}`);
     };
 
     if (intents.macro !== undefined) {
@@ -531,7 +555,6 @@ export class AgentDriver {
       else {
         if (n === 0) this.want.delete(id);
         else this.want.set(id, Math.floor(n));
-        this.unmetNoted.delete(id);
         applied.push(`W ${id} ${n}`);
       }
     }
@@ -572,11 +595,15 @@ export class AgentDriver {
           free.sort((a, b) => Math.hypot(a.x - anchor.x, a.y - anchor.y) - Math.hypot(b.x - anchor.x, b.y - anchor.y) || a.id - b.id);
           const taken = free.slice(0, need);
           for (const u of taken) this.squadOf.set(u.id, s.squad);
-          if (taken.length < need) this.note(`S ${s.squad}: ${type} 只有 ${inSquad.length + taken.length} 个，不够 ${n} 个`);
+          if (taken.length < need) this.p.show(`${s.squad}队：${this.def(type)?.name ?? type}只有 ${inSquad.length + taken.length} 个，不够 ${n} 个`);
           applied.push(`S ${s.squad} ${type} ${inSquad.length + taken.length}`);
         }
       }
     }
+
+    // A squad given an order, dissolved or merged is no longer "sent home by this engine".
+    for (const s of intents.squads ?? []) if (s.take === "none" || s.take === "all") this.sentHome.clear();
+    for (const o of intents.orders ?? []) this.sentHome.delete(o.squad);
 
     for (const o of intents.orders ?? []) {
       const what = `A ${o.squad} ${o.verb}${o.place ? ` ${o.place}` : ""}`;
@@ -629,11 +656,6 @@ export class AgentDriver {
     }
     if (this.want.size) parts.push(`需求 ${[...this.want].map(([id, n]) => `${this.def(id)?.name ?? id}×${n}`).join(" ")}`);
     return parts.join(" · ");
-  }
-
-  private note(text: string): void {
-    this.notes.push(text);
-    if (this.notes.length > NOTES_MAX) this.notes.shift();
   }
 
   // ======================================================================================
@@ -792,7 +814,32 @@ export class AgentDriver {
   // ======================================================================================
 
   private view(u: SimUnit): UnitView {
-    return { id: u.id, type: u.typeId, hp: Math.round(u.hp), maxHp: Math.round(u.maxHp), x: Math.round(u.x), y: Math.round(u.y) };
+    const v: UnitView = { id: u.id, type: u.typeId, hp: Math.round(u.hp), maxHp: Math.round(u.maxHp), x: Math.round(u.x), y: Math.round(u.y) };
+    const t = this.attackTarget(u);
+    if (t) v.tgt = { id: t.id, type: t.typeId, ours: t.owner === this.p.player };
+    return v;
+  }
+
+  /**
+   * What a unit is attacking right now, or null. The sim keeps ONE `targetId` for every order
+   * that has a unit as its object — a unit told to FOLLOW the hero has the hero there — so it
+   * is an attack target only under an attack order (`issueAttack`, which an acquired target
+   * also goes through) or an attack-move that has picked somebody up (`tickAttackMove`).
+   * Found by reading a real state: every unit following the hero was listed as attacking it.
+   */
+  private attackTarget(u: SimUnit): SimUnit | null {
+    if (u.targetId === null || (u.order !== "attack" && u.order !== "attackmove")) return null;
+    const t = this.world.units.get(u.targetId);
+    return t && t.hp > 0 ? t : null;
+  }
+
+  /** Our finished halls — what "at the base" is measured from (`BASE_RADIUS`). */
+  private halls(): SimUnit[] {
+    const out: SimUnit[] = [];
+    for (const u of this.world.units.values()) {
+      if (u.owner === this.p.player && u.hp > 0 && u.building && u.depotGold) out.push(u);
+    }
+    return out;
   }
 
   /** The names of the types `ids` holds that the agent_engine has not been told yet. */
@@ -846,12 +893,18 @@ export class AgentDriver {
     const bld = new Map<string, { n: number; done: number }>();
     const making = new Map<string, number>();
     const types = new Set<string>();
+    const hurt: UnitView[] = [];
     for (const u of this.world.units.values()) {
       if (u.owner !== player || u.hp <= 0 || u.isIllusion) continue;
       if (u.building) {
         const b = bld.get(u.typeId) ?? bld.set(u.typeId, { n: 0, done: 0 }).get(u.typeId)!;
         b.n++;
-        if (u.building.constructionLeft <= 0) b.done++;
+        if (u.building.constructionLeft <= 0) {
+          b.done++;
+          // Damaged: below its full life once built (one going up is not damage), by the whole
+          // numbers the state shows — a finished building may sit a fraction under its maximum.
+          if (Math.round(u.hp) < Math.round(u.maxHp)) hurt.push(this.view(u));
+        }
         for (const job of u.building.queue) making.set(job.unitId, (making.get(job.unitId) ?? 0) + 1);
         types.add(u.typeId);
       } else if (u.isPeon) {
@@ -867,30 +920,43 @@ export class AgentDriver {
     }
     const enemy: AgentState["enemy"] = [];
     const creeps: UnitView[] = [];
+    const halls = this.halls();
     for (const u of this.seen(true)) {
       types.add(u.typeId);
       if (u.owner < 0 || u.isCreep) creeps.push(this.view(u));
-      else enemy.push({ ...this.view(u), cls: this.classOf(u) });
+      else {
+        const base = halls.some((h) => Math.hypot(u.x - h.x, u.y - h.y) <= BASE_RADIUS);
+        enemy.push({ ...this.view(u), cls: this.classOf(u), base });
+      }
     }
     for (const id of making.keys()) types.add(id);
+    for (const v of [...army, ...enemy]) if (v.tgt) types.add(v.tgt.type);
+    // What the player asked for that cannot be started yet, and what each of those requires.
+    const wantBlocked: Record<string, string[]> = {};
+    for (const id of this.want.keys()) {
+      if (ai.makeable(id) && ai.techMeets(id)) continue;
+      wantBlocked[id] = this.p.host.tech.requirements(id).map((r) => r.tech);
+      for (const r of wantBlocked[id]) types.add(r);
+    }
     const squads = new Map<number, number>();
     for (const a of army) squads.set(a.sq, (squads.get(a.sq) ?? 0) + 1);
     for (const s of this.orders.keys()) if (!squads.has(s)) squads.set(s, 0);
     if (!squads.has(1)) squads.set(1, 0);
+    const food = this.p.food();
     const state: AgentState & { names?: Record<string, CatalogEntry> } = {
       t: Math.round(this.clock),
       summoned: this.summoned,
       gold: Math.floor(ai.gold()),
       wood: Math.floor(ai.wood()),
-      food: [ai.foodUsed(), ai.foodCap()],
+      food: [food.used, food.made],
       hero: hero
         ? {
           ...this.view(hero), lvl: hero.level, mp: Math.round(hero.mana), maxMp: Math.round(hero.maxMana),
-          alive: hero.hp > 0, at: nearestPlace(this.places, hero.x, hero.y).id,
+          alive: hero.hp > 0,
         }
         // Fallen: the body is gone from the world until the altar brings it back.
         : this.heroDown
-          ? { id: 0, type: ai.heroId, hp: 0, maxHp: 0, x: 0, y: 0, lvl: 0, mp: 0, maxMp: 0, alive: false, at: "home" }
+          ? { id: 0, type: ai.heroId, hp: 0, maxHp: 0, x: 0, y: 0, lvl: 0, mp: 0, maxMp: 0, alive: false }
           : null,
       army,
       peons,
@@ -900,18 +966,19 @@ export class AgentDriver {
       creeps,
       macro: this.macro,
       want: Object.fromEntries(this.want),
+      wantBlocked,
       squads: [...squads].sort((a, b) => a[0] - b[0]).map(([squad, n]) => {
         const o = this.orderOf(squad);
-        return { squad, n, verb: o.verb, place: o.place, focus: this.focus.get(squad) ?? null };
+        return { squad, n, verb: o.verb, place: o.place, focus: this.focus.get(squad) ?? null, sentHome: this.sentHome.has(squad) };
       }),
+      hurt,
+      mineGold: Math.floor(ai.goldOwned()),
       said: this.said,
-      notes: this.notes,
     };
     if (hero) types.add(hero.typeId);
     const names = this.newNames(types);
     if (names) state.names = names;
     this.said = [];
-    this.notes = [];
     return state;
   }
 }

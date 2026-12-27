@@ -86,6 +86,9 @@ export interface UnitView {
   maxHp: number;
   x: number;
   y: number;
+  /** What the unit is attacking right now, when it has a target: the sim's own `targetId`.
+   *  `ours` says the target is one of the player's units or buildings. */
+  tgt?: { id: number; type: string; ours: boolean };
 }
 
 export interface AgentState {
@@ -96,7 +99,7 @@ export interface AgentState {
   gold: number;
   wood: number;
   food: [used: number, cap: number];
-  hero: (UnitView & { lvl: number; mp: number; maxMp: number; alive: boolean; at: string }) | null;
+  hero: (UnitView & { lvl: number; mp: number; maxMp: number; alive: boolean }) | null;
   /** Our fighting units — everything but the hero, the workers and the buildings. */
   army: Array<UnitView & { sq: number }>;
   peons: { total: number; gold: number; wood: number; build: number; idle: number };
@@ -104,19 +107,25 @@ export interface AgentState {
   bld: Array<{ type: string; n: number; done: number }>;
   /** What is being trained or researched right now. */
   making: Array<{ type: string; n: number }>;
-  /** Enemy PLAYER units and buildings this player can SEE right now (fog of war applies). */
-  enemy: Array<UnitView & { cls: UnitClass }>;
+  /** Enemy PLAYER units and buildings this player can SEE right now (fog of war applies).
+   *  `base`: it stands within 1600 of one of our halls (exec.ts `BASE_RADIUS`). */
+  enemy: Array<UnitView & { cls: UnitClass; base: boolean }>;
+  /** Our finished buildings that are below their full life. */
+  hurt: UnitView[];
+  /** Gold left in the mines our halls stand at. */
+  mineGold: number;
   /** Creeps in sight. */
   creeps: UnitView[];
   /** The standing intents, as the execution engine holds them. */
   macro: "auto" | "hold";
   want: Record<string, number>;
-  squads: Array<{ squad: number; n: number; verb: Verb; place: string; focus: Selector | null }>;
+  /** The requests in `want` that cannot be started yet, each with the type ids it requires. */
+  wantBlocked: Record<string, string[]>;
+  /** `sentHome`: the execution engine pulled this squad home hurt from a harass; its standing
+   *  order is that retreat until the player gives it another. */
+  squads: Array<{ squad: number; n: number; verb: Verb; place: string; focus: Selector | null; sentHome: boolean }>;
   /** What the player typed since the last `state`. */
   said: Array<{ t: number; text: string }>;
-  /** What the execution engine has to report since the last `state`: an intent it refused and
-   *  why, a squad that came home hurt, the base under attack. */
-  notes: string[];
 }
 
 export interface Hello {

@@ -93,6 +93,7 @@ export function bootAgent(): void {
         const driver: AgentDriver = new AgentDriver({
           host: parts.host, player: parts.localPlayer, starts: parts.starts, seed: parts.seed,
           show: (text, who) => overlay.say(text, who),
+          food: () => parts.food(parts.localPlayer),
           adjutantType: cfg.unit,
           spawn: (typeId, x, y, owner) => scene.agentSpawn(typeId, x, y, owner),
         });

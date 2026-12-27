@@ -60,10 +60,3 @@ export function buildPlaces(
   });
   return places.map((p) => ({ ...p, x: Math.round(p.x), y: Math.round(p.y) }));
 }
-
-/** The place a point is nearest to — how a position is said in words. */
-export function nearestPlace(places: readonly Place[], x: number, y: number): Place {
-  let best = places[0];
-  for (const p of places) if (dist(p.x, p.y, x, y) < dist(best.x, best.y, x, y)) best = p;
-  return best;
-}

@@ -1942,8 +1942,15 @@ export class RtsController {
   /** …and its click. */
   agentSummon: (() => void) | null = null;
   /** What the adjutant is handed: the AI host a computer seat gets, and where each seat starts. */
-  agentParts(): { host: PlusHost | null; localPlayer: number; starts: ReadonlyArray<{ player: number; x: number; y: number }>; seed: number } {
-    return { host: this.plusHost, localPlayer: this.localPlayer, starts: this.meleeStarts, seed: this.meleeSeed };
+  agentParts(): {
+    host: PlusHost | null; localPlayer: number; starts: ReadonlyArray<{ player: number; x: number; y: number }>; seed: number;
+    /** The food line as the player's own resource bar shows it (`Authority.foodFor`). */
+    food(player: number): { used: number; made: number };
+  } {
+    return {
+      host: this.plusHost, localPlayer: this.localPlayer, starts: this.meleeStarts, seed: this.meleeSeed,
+      food: (player) => this.authority.foodFor(player),
+    };
   }
 
   /**
