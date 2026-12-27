@@ -69,9 +69,15 @@ export interface DriverParts {
   player: number;
   starts: ReadonlyArray<{ player: number; x: number; y: number }>;
   seed: number;
-  /** A line for the player (the overlay). */
-  show(text: string): void;
+  /** A line for the player (the overlay): the adjutant's own, or the player's echoed back. */
+  show(text: string, who?: "agent" | "player"): void;
+  /** The adjutant's BODY: which unit type it wears, and how one is put on the map. */
+  adjutantType: string;
+  spawn(typeId: string, x: number, y: number, owner: number): Promise<number | null>;
 }
+
+/** How far from the altar the adjutant stands, toward the hall. World units. */
+const ADJUTANT_STANDOFF = 300;
 
 export class AgentDriver {
   /** design.md §1: nothing is driven until the player summons the adjutant. */
@@ -213,7 +219,11 @@ export class AgentDriver {
     }
     ai.runBuildLoop();
     // The base under attack, and the all-clear: the two things the model may act on by itself.
+    // A creep asleep at a camp the map put beside the base is not an attack (the plan above
+    // keeps Computer+'s plain reading, which its tower rows were tuned on).
+    ai.ignoresRestingCreeps = true;
     const threat = ai.townThreat();
+    ai.ignoresRestingCreeps = false;
     if (threat) {
       if (!this.underAttack || this.clock - this.threatNoted > 20) {
         this.threatNoted = this.clock;
@@ -279,7 +289,7 @@ export class AgentDriver {
       if (u.owner !== this.p.player || u.hp <= 0) continue;
       const def = this.def(u.typeId);
       if (!def) continue;
-      if (!u.building && !u.isPeon && !u.isIllusion && !u.isSummon) food += def.foodUsed;
+      if (!u.building && !u.isPeon && !u.isIllusion && !u.isSummon && !u.foodFree) food += def.foodUsed;
       for (const job of u.building?.queue ?? []) {
         if (job.kind !== "unit") continue;
         const made = this.def(job.unitId);
@@ -318,7 +328,7 @@ export class AgentDriver {
     const out: SimUnit[] = [];
     for (const u of this.world.units.values()) {
       if (u.owner !== this.p.player || u.hp <= 0 || u.building || u.isPeon || u.isHero) continue;
-      if (isOffField(u) || u.ward || u.locust) continue;
+      if (isOffField(u) || u.ward || u.locust || this.isAdjutant(u)) continue;
       out.push(u);
     }
     return out;
@@ -642,7 +652,57 @@ export class AgentDriver {
     this.macroT = MACRO_PERIOD;
     this.armyT = ARMY_PERIOD;
     this.p.show("副官已就位：除英雄外的单位由我指挥。");
+    void this.embody();
     return true;
+  }
+
+  /** The adjutant's body, or 0 before it stands. */
+  adjutantId = 0;
+  private embodying = false;
+
+  private isAdjutant(u: SimUnit): boolean {
+    return u.id === this.adjutantId || (this.embodying && u.typeId === this.p.adjutantType);
+  }
+
+  /**
+   * Give the adjutant a BODY: one unit of `adjutantType`, set down beside the altar on the
+   * hall's side, where it stays. It is a figure, not a soldier — it takes no food, cannot be
+   * hurt or targeted, and its weapons are off — so summoning it is worth nothing in a fight and
+   * losing it is not a way to lose the adjutant. Nobody orders it: the squads leave it out, and
+   * the player's own orders to anything but the hero are refused (`gate`).
+   */
+  private async embody(): Promise<void> {
+    if (this.adjutantId || this.embodying) return;
+    const def = this.def(this.p.adjutantType);
+    if (!def) {
+      console.warn(`[agent] no unit type ${this.p.adjutantType} in this install — the adjutant has no body`);
+      return;
+    }
+    const home = this.place("home") ?? { x: 0, y: 0 };
+    let altar: SimUnit | null = null;
+    for (const u of this.world.units.values()) {
+      if (u.owner === this.p.player && u.hp > 0 && u.typeId === this.table.altar && (u.building?.constructionLeft ?? 0) <= 0) altar = u;
+    }
+    // Beside the altar, toward the hall; with no altar (a dev boot's `agent=auto`), beside the hall.
+    const from = altar ?? home;
+    const mine = this.world.nearestMine(home.x, home.y, 3000);
+    const to = altar ? home : mine ? { x: 2 * home.x - mine.x, y: 2 * home.y - mine.y } : { x: home.x, y: home.y - 1 };
+    const d = Math.hypot(to.x - from.x, to.y - from.y) || 1;
+    const x = from.x + ((to.x - from.x) / d) * ADJUTANT_STANDOFF;
+    const y = from.y + ((to.y - from.y) / d) * ADJUTANT_STANDOFF;
+    this.embodying = true;
+    try {
+      const id = await this.p.spawn(def.id, x, y, this.p.player);
+      const u = id === null ? undefined : this.world.units.get(id);
+      if (!u) return;
+      this.adjutantId = u.id;
+      u.foodFree = true;
+      u.nameOverride = "副官";
+      this.world.setInvulnerable(u.id, true);
+      for (const w of u.weapons) this.world.setUnitField(u.id, "weaponAttacksEnabled", 0, w.slot);
+    } finally {
+      this.embodying = false;
+    }
   }
 
   /** The summons as the altar's card shows it (`RtsController.agentButton`): on a finished
@@ -651,7 +711,8 @@ export class AgentDriver {
     if (this.summoned) return null;
     const u = this.world.units.get(unitId);
     if (!u || u.owner !== this.p.player || u.typeId !== this.table.altar) return null;
-    const icon = (this.def("oshm") ?? this.def(this.table.worker))?.icon ?? "";
+    // The button wears the face of the unit that will stand there.
+    const icon = (this.def(this.p.adjutantType) ?? this.def(this.table.worker))?.icon ?? "";
     return {
       name: "召唤副官", hotkey: "G", icon,
       desc: "召唤副官：除英雄以外的所有单位交给副官指挥，你只操作英雄。不消耗资源，没有冷却。",
@@ -662,14 +723,24 @@ export class AgentDriver {
   /** A chat line the authority delivered. The player's own lines are instructions once the
    *  adjutant is there; "/agent" (or "召唤副官") is the summons until the altar has a button. */
   heard(line: ChatLine): void {
-    if (line.from !== this.p.player) return;
-    const text = line.text.trim();
+    if (line.from === this.p.player) this.told(line.text);
+  }
+
+  /** The player's words to the adjutant — a line of chat, or the adjutant's own entry box
+   *  (overlay.ts). Read by the agent_engine at its next fire. */
+  told(raw: string): void {
+    const text = raw.trim();
     if (!text) return;
     if (/^(\/agent|召唤副官|召唤)$/i.test(text)) {
       this.summon();
       return;
     }
-    if (this.summoned) this.said.push({ t: Math.round(this.clock), text });
+    if (!this.summoned) {
+      this.p.show("副官还没有召唤：选中造好的祭坛，点「召唤副官」。");
+      return;
+    }
+    this.p.show(text, "player");
+    this.said.push({ t: Math.round(this.clock), text });
   }
 
   /**
@@ -789,7 +860,7 @@ export class AgentDriver {
         else if (u.resKind === "gold" || u.inMine) peons.gold++;
         else if (u.resKind === "lumber") peons.wood++;
         else peons.idle++;
-      } else if (!u.isHero && !isOffField(u) && !u.ward && !u.locust) {
+      } else if (!u.isHero && !isOffField(u) && !u.ward && !u.locust && !this.isAdjutant(u)) {
         army.push({ ...this.view(u), sq: this.squad(u) });
         types.add(u.typeId);
       }

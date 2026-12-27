@@ -5782,6 +5782,13 @@ export class MapViewerScene {
     if (made.length === 1 && req.owner === this.localPlayer) this.rts.selectSingle(made[0]);
   }
 
+  /** The WC3 agent's (src/agent/): stand the adjutant's body on the map — one unit of the
+   *  player's own, made the way every other unit is. Answers its sim id, or null. */
+  async agentSpawn(typeId: string, x: number, y: number, owner: number): Promise<number | null> {
+    const def = this.registry.get(typeId);
+    return def && this.rts ? this.spawnUnit(def, x, y, owner, this.teamOf(owner)) : null;
+  }
+
   /** The dev drawer's armed click-to-place (HudDriver.armDevPlace): while set, a left-click
    *  on the map spawns there instead of selecting, under the green order reticle. */
   private devPlace: { onPlace: (x: number, y: number) => void; onCancel: () => void } | null = null;

@@ -34,6 +34,8 @@ export class AgentLink {
     private readonly driver: AgentDriver,
     private readonly match: { map: string; player: number; race: string },
     private readonly onStatus: (connected: boolean) => void,
+    /** The model's thinking, for the screen (protocol.ts `think`). */
+    private readonly onThink: (text: string, done: boolean) => void,
   ) {
     this.dial();
   }
@@ -106,6 +108,7 @@ export class AgentLink {
     if (msg.t === "get") this.send({ t: "state", id: msg.id, state: this.driver.state() });
     else if (msg.t === "intents") this.send({ t: "ack", id: msg.id, ...this.driver.apply(msg.intents ?? {}) });
     else if (msg.t === "say") this.driver.apply({ say: String(msg.text ?? "") });
+    else if (msg.t === "think") this.onThink(String(msg.text ?? "").slice(0, 200), msg.done === true);
   }
 
   close(): void {

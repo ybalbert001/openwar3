@@ -133,7 +133,10 @@ export interface Hello {
 export type ToPage =
   | { t: "get"; id: number }
   | { t: "intents"; id: number; intents: Intents }
-  | { t: "say"; text: string };
+  | { t: "say"; text: string }
+  /** What the model is thinking, as it is written: the line so far, then once more with `done`
+   *  when the line is whole. Shown on screen and nothing else (design.md §4). */
+  | { t: "think"; text: string; done: boolean };
 
 export type ToEngine =
   | Hello
