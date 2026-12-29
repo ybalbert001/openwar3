@@ -18,6 +18,16 @@
  *  input method. */
 export const ENTRY_KEY = "Backquote";
 
+/** The key that means "the player has let go of ` — send what the input method writes". Sent by
+ *  the Karabiner rule (`~/.config/karabiner/assets/complex_modifications/wc3-agent.json`) when the
+ *  ` key comes up; no keyboard has it, so it is never pressed by hand. */
+export const SEND_KEY = "F18";
+/** Send once the text has stood still this long (the input method writes the words in after the
+ *  key is let go, and may correct them once more). */
+const SETTLE_MS = 100;
+/** Give up waiting for words after this long; the box stays open for Enter. */
+const SEND_WAIT_MS = 8000;
+
 const TALK_LINES = 5;
 const THOUGHT_LINES = 4;
 
@@ -53,6 +63,10 @@ export class AgentOverlay {
   /** The thought being written right now, or null between replies. */
   private live: string | null = null;
   private readonly onKey: (e: KeyboardEvent) => void;
+  /** The auto-send armed by SEND_KEY, or null. */
+  private sendTimer: ReturnType<typeof setInterval> | null = null;
+  private composing = false;
+  private changedAt = 0;
 
   /**
    * `clock` is the match's game time in seconds (a thought is stamped with it); `submit` takes
@@ -87,14 +101,22 @@ export class AgentOverlay {
     // as well for any that listens further up.
     this.entry.addEventListener("keydown", (e) => {
       e.stopPropagation();
+      if (e.code === SEND_KEY) {
+        e.preventDefault();
+        this.armSend();
+        return;
+      }
       // Enter that only confirms an input method's candidate is not a send.
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Enter") {
-        const text = this.entry.value.trim();
-        this.closeEntry();
-        if (text) this.submit(text);
-      } else if (e.key === "Escape") this.closeEntry();
+      if (e.key === "Enter") this.send();
+      else if (e.key === "Escape") this.closeEntry();
     });
+    this.entry.addEventListener("compositionstart", () => (this.composing = true));
+    this.entry.addEventListener("compositionend", () => {
+      this.composing = false;
+      this.changedAt = Date.now();
+    });
+    this.entry.addEventListener("input", () => (this.changedAt = Date.now()));
     this.entry.addEventListener("keyup", (e) => e.stopPropagation());
     this.entry.addEventListener("keypress", (e) => e.stopPropagation());
     this.entry.addEventListener("blur", () => this.closeEntry());
@@ -120,7 +142,31 @@ export class AgentOverlay {
     }, 0);
   }
 
+  private send(): void {
+    const text = this.entry.value.trim();
+    this.closeEntry();
+    if (text) this.submit(text);
+  }
+
+  /** ` was let go: send as soon as the input method's words have stood still for SETTLE_MS. */
+  private armSend(): void {
+    this.stopSend();
+    const armedAt = Date.now();
+    this.changedAt = armedAt;
+    this.sendTimer = setInterval(() => {
+      const now = Date.now();
+      if (!this.composing && this.entry.value.trim() && now - this.changedAt >= SETTLE_MS) this.send();
+      else if (now - armedAt >= SEND_WAIT_MS) this.stopSend();
+    }, 25);
+  }
+
+  private stopSend(): void {
+    if (this.sendTimer !== null) clearInterval(this.sendTimer);
+    this.sendTimer = null;
+  }
+
   private closeEntry(): void {
+    this.stopSend();
     if (this.entry.style.display === "none") return;
     this.entry.style.display = "none";
     this.hint.style.display = "block";
