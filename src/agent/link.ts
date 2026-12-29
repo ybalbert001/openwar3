@@ -88,7 +88,7 @@ export class AgentLink {
     if (!this.driver.ready()) return false;
     const hello: Hello = {
       t: "hello", proto: 1, map: this.match.map, player: this.match.player, race: this.match.race,
-      places: this.driver.places, catalog: this.driver.catalog(),
+      places: this.driver.places, catalog: this.driver.catalog(), foes: this.driver.foes(),
     };
     this.send(hello);
     this.greeted = true;

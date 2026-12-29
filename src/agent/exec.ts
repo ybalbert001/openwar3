@@ -4,15 +4,17 @@ import type { UnitDef } from "../data/units";
 import type { PlayableRace } from "../data/races";
 import { isOffField, type SimUnit } from "../sim/world";
 import { AiPlayer, hostileToPlayer } from "../ai/aiPlayer";
-import { MELEE_INSANE, MELEE_NORMAL } from "../ai/ids";
+import { BUILD_EXPAND, BUILD_UNIT, MELEE_INSANE, MELEE_NORMAL } from "../ai/ids";
+import { PlusCaster } from "../ai/plus/casting";
 import { lumberCrew, type PlusHost } from "../ai/plus";
 import { buildPlan, harvestPlan, type PlusCtx } from "../ai/plus/plan";
 import { PLUS_RACES, rollStrategy, rollTransition, tableForDifficulty, type PlusRaceTable, type PlusStrategy } from "../ai/plus/races";
 import { liveProfile, plusProfile, type PlusProfile } from "../ai/plus/profile";
+import type { AbilityDef } from "../data/abilities";
 import type { EnemyRead } from "../ai/plus/counter";
 import {
   CLASSES, PICKS, VERBS,
-  type AgentState, type CatalogEntry, type Intents, type Place, type Selector, type UnitClass, type UnitView, type Verb,
+  type AgentState, type CatalogEntry, type Econ, type Intents, type Place, type Selector, type UnitClass, type UnitView, type Verb,
 } from "./protocol";
 import { buildPlaces } from "./places";
 
@@ -27,12 +29,21 @@ import { buildPlaces } from "./places";
 //                 the harvest split, the build ladder, placement) on an `AiPlayer` seated on the
 //                 PLAYER's seat, with the hero rows out of it. What the player asked for goes
 //                 into the ladder right under the altar (`PlusCtx.agentRows`).
-//   the army      one order per squad (`Verb` + a named place), re-issued only when a unit has
-//                 fallen off it.
-//   squads        which unit is in which squad.
-//   focus         a selector per squad; the TARGET is computed here, every pass, from what the
+//   the army      one order per GROUP (`Verb` + a named place), re-issued only when a unit has
+//                 fallen off it. WHO an order is for is a selection condition, as the target of
+//                 a focus rule is (design.md §2): the main army, everybody, every unit of a
+//                 type, N units of a type, the hurt ones. A real match showed why: the player
+//                 says "the Raiders", "the Berserkers", "the hurt ones", and a model that had to
+//                 write a squad number first got 1 of 14 such orders right.
+//   groups        the main army ("1"); a TYPE group (its id is the type's — every unit of the
+//                 type, those trained later too); a PARTY ("2".."9": the units picked for
+//                 `type:n` or `hurt`, workers among them — a worker sent to scout is a party).
+//   focus         a selector per group; the TARGET is computed here, every pass, from what the
 //                 player can see (design.md §5: the model names the condition, the engine finds
 //                 the unit — measured at 19–20 % when a 30B model is asked to find it itself).
+//   spells        Computer+'s own caster (src/ai/plus/casting.ts) presses the army's spells in
+//                 a fight (design.md §1: casting is the agent's), and a rule the player gave —
+//                 "the Raiders net their Archmage" — is carried out here every pass.
 //
 // The hero is the player's (design.md §1): nothing here ever orders it, the build ladder never
 // asks for one, and once the adjutant is summoned `gate` refuses the player's own orders to
@@ -59,6 +70,25 @@ const REISSUE_SECS = 3;
 const BASE_RADIUS = 1600;
 /** The base counts as safe again this long after the last enemy was seen in it. */
 const THREAT_CLEAR_SECS = 8;
+/** "The hurt ones" (`A hurt …`): a unit under this fraction of its life. OURS. */
+const HURT_PCT = 0.5;
+/** How far from itself a unit looks for a target of a spell rule the player gave: about what
+ *  it can see ("net him when you see him"), so it leaves its place to cast and comes back. */
+const CAST_SIGHT = 1300;
+/** One target is not given the same spell by a second unit inside this many game seconds. */
+const CAST_CLAIM_SECS = 6;
+/** A decision the player's intents do not cover — a second town, the next hall tier — is
+ *  proposed on the panel and goes ahead this many game seconds later unless they say no
+ *  (design.md §1: "the adjutant proposes; with no answer the default is taken"). */
+const PROPOSE_SECS = 25;
+
+const VERB_ZH: Record<Verb, string> = {
+  follow: "跟随英雄", attack: "进攻", move: "移动到", defend: "防守", retreat: "撤回基地", harass: "骚扰", hold: "原地坚守", rejoin: "归队",
+};
+const PICK_ZH: Record<string, string> = { lowest_hp: "血最少的", lowest_hp_pct: "血量比例最低的", highest_hp: "血最多的", nearest: "最近的" };
+const CLASS_ZH: Record<string, string> = {
+  any: "敌人", hero: "英雄", worker: "农民", building: "建筑", tower: "塔", caster: "法师", ranged: "远程", melee: "近战", air: "空军",
+};
 // What happens to an intent — refused, cut short, a squad pulled home hurt — is told to the
 // PLAYER, on the panel, and never to the model: the model's context holds the state of the match
 // and the player's words, not the execution engine's commentary (design.md §3, §4). Where such
@@ -94,11 +124,26 @@ export class AgentDriver {
   summoned = false;
   macro: "auto" | "hold" = "auto";
   readonly want = new Map<string, number>();
-  private readonly squadOf = new Map<number, number>();
-  private readonly orders = new Map<number, SquadOrder>();
-  private readonly focus = new Map<number, Selector>();
-  /** Squads this engine pulled home hurt from a harass, until they are given another order. */
-  private readonly sentHome = new Set<number>();
+  /** The PARTIES: unit id → party number 2..9. Everything else is in its type's group when
+   *  that type has an order or a focus rule of its own, and in the main army ("1") when not. */
+  private readonly partyOf = new Map<number, number>();
+  /** Standing orders by group id: "1", a party's number, or a type id. */
+  private readonly orders = new Map<string, SquadOrder>();
+  private readonly focus = new Map<string, Selector>();
+  /** Groups this engine pulled home hurt from a harass, until they are given another order. */
+  private readonly sentHome = new Set<string>();
+  /** Types the player said never to make ("no more Grunts"). */
+  private readonly ban = new Set<string>();
+  /** The economy's switches (protocol.ts `Econ`). */
+  private econ: Econ = { expand: "auto", tech: "auto", army: "on", mix: null };
+  /** Decisions proposed to the player and the game second each was proposed at. */
+  private readonly proposed = new Map<string, number>();
+  /** The player's spell rules, by `type:code`. */
+  private readonly casts = new Map<string, { type: string; code: string; sel: Selector | null }>();
+  /** `code:targetId` → the game second until which nobody else casts that spell on that target
+   *  (four Raiders were seen netting one Archmage inside five seconds). */
+  private readonly castClaim = new Map<string, number>();
+  private readonly caster: PlusCaster;
   private said: Array<{ t: number; text: string }> = [];
   private readonly issued = new Map<number, { key: string; t: number }>();
   private readonly ai: AiPlayer;
@@ -132,6 +177,30 @@ export class AgentDriver {
     const roll = (lo: number, hi: number): number => this.ai.randomInt(lo, hi);
     this.strategy = rollTransition(rollStrategy(this.table, this.profile.techTier, roll, false), roll);
     this.places = buildPlaces(host, player, p.starts);
+    // The army's spells in a fight are the agent's to press (design.md §1), and Computer+
+    // already knows when each is worth pressing. Its orders are let through for the ARMY only:
+    // the hero is the player's, and what a building or a worker does when the base is attacked
+    // (the caster's town bell) is a defence nobody ordered.
+    this.caster = new PlusCaster({
+      world: host.world,
+      player,
+      def: (id) => host.abilities.get(id),
+      hostile: (u) => hostileToPlayer(host, player, u),
+      order: (cmd) => {
+        if (cmd.c !== "cast" && cmd.c !== "autocast") return false;
+        const u = host.world.units.get(cmd.unitId);
+        if (!u || u.owner !== player || u.isHero || u.building || u.isPeon || this.isAdjutant(u)) return false;
+        if (cmd.c === "cast" && cmd.targetId) {
+          // One spell on one target at a time, the player's rules and the caster's own alike.
+          const claim = `${cmd.code}:${cmd.targetId}`;
+          if ((this.castClaim.get(claim) ?? 0) > this.clock) return false;
+          if (!host.execute(player, cmd)) return false;
+          this.castClaim.set(claim, this.clock + CAST_CLAIM_SECS);
+          return true;
+        }
+        return host.execute(player, cmd);
+      },
+    }, this.profile, () => this.ai.randomInt(0, 9999) / 10000);
   }
 
   private get world() {
@@ -216,6 +285,10 @@ export class AgentDriver {
     ai.refresh();
     ai.applyRepairs();
     ai.resumeOrphans();
+    // A worker in a party (a scout) is spoken for: the harvest plan leaves it where it is.
+    const held = new Set<number>();
+    for (const id of this.partyOf.keys()) if (this.world.units.get(id)?.isPeon) held.add(id);
+    ai.captainHeld = held;
     const ctx = this.ctx();
     harvestPlan(ctx);
     ai.applyHarvest();
@@ -227,7 +300,11 @@ export class AgentDriver {
       ai.initBuildArray();
       this.agentRows(ai);
     }
+    this.gateRows();
     ai.runBuildLoop();
+    // "Expand now" is one town: once its hall is going up the switch falls back to the default,
+    // under which the next one is proposed first.
+    if (this.econ.expand === "now" && this.hallCount() > this.hallsAtNow) this.econ.expand = "auto";
     // The base under attack, and the all-clear, said to the PLAYER: with no order of theirs the
     // adjutant does not pull the army home (design.md §1), so they have to be told. The model
     // is not told this conclusion; it reads the enemies at the base in the state.
@@ -270,15 +347,80 @@ export class AgentDriver {
     return best;
   }
 
-  private ctx(): PlusCtx {
+  /**
+   * Take out of the build ladder what the player has not agreed to, before it is paid for.
+   *
+   * A type they banned. And the two decisions design.md §1 names as theirs — a second town,
+   * the next hall tier: the first time the plan asks for one it is PROPOSED on the panel, and
+   * its row is held back for `PROPOSE_SECS`; said no to (`E expand off`, `E tech 1`), the plan
+   * stops asking. A decision their own intent already covers (`E expand now`, a tier they
+   * named) is not proposed.
+   */
+  private gateRows(): void {
     const { ai } = this;
+    const [, t2, t3] = this.table.halls;
+    ai.dropBuildRows((row) => {
+      if (this.ban.has(row.item)) return true;
+      const key = row.type === BUILD_EXPAND ? `expand${row.qty}`
+        : row.type === BUILD_UNIT && row.item === t2 ? "tier2"
+          : row.type === BUILD_UNIT && row.item === t3 ? "tier3" : "";
+      if (!key) return false;
+      if (row.type === BUILD_UNIT && ai.count(row.item) >= row.qty) return false;
+      if (key.startsWith("expand") ? this.econ.expand === "now" : this.econ.tech !== "auto") return false;
+      let at = this.proposed.get(key);
+      if (at === undefined) {
+        // Not before it could be started: the plan lists a tier-up long before it can pay for
+        // one (seen proposed at the summons, 69 seconds in), and a proposal is a question about
+        // now. Until then the row stands, as it would with no adjutant: the plan saves for it.
+        // (Priced as the loop prices it: a tier-up costs the upgrade, not the whole hall.)
+        const price = ai.priceOf(row.item);
+        if (price && (ai.gold() < price.gold || ai.wood() < price.lumber)) return false;
+        at = this.clock;
+        this.proposed.set(key, at);
+        const what = key === "tier2" ? "升二本" : key === "tier3" ? "升三本" : "开分矿";
+        const no = key.startsWith("expand") ? "别开矿" : "别升本";
+        this.p.show(`提议：${what}。不同意就说「${no}」，${PROPOSE_SECS} 秒内没有回应我就开始。`);
+      }
+      return this.clock - at < PROPOSE_SECS;
+    });
+  }
+
+  /** The proposals still waiting for the player, and how many game seconds each has left. */
+  private pending(): Array<{ key: string; left: number }> {
+    const out: Array<{ key: string; left: number }> = [];
+    for (const [key, at] of this.proposed) {
+      const left = Math.ceil(PROPOSE_SECS - (this.clock - at));
+      if (left > 0) out.push({ key: key.startsWith("expand") ? "expand" : key, left });
+    }
+    return out;
+  }
+
+  private ctx(): PlusCtx {
+    const { ai, econ } = this;
     const [t1, t2, t3] = this.table.halls;
     const tier = ai.countDone(t3) > 0 ? 3 : ai.countDone(t2) > 0 ? 2 : ai.countDone(t1) > 0 ? 1 : 0;
+    // The player's switches are laid over the plan's own numbers: how far it techs, whether it
+    // takes a second town and when, whether it trains an army by itself, and of what.
+    const base = liveProfile(this.profile, this.clock);
+    const profile: PlusProfile = {
+      ...base,
+      techTier: econ.tech === "auto" ? base.techTier : Math.min(base.techTier, econ.tech),
+      expansions: econ.expand === "off" ? 0 : base.expansions,
+      expandDelay: econ.expand === "now" ? 0 : base.expandDelay,
+      armyFood: econ.army === "off" ? 0 : base.armyFood,
+    };
+    let strategy: PlusStrategy = this.strategy;
+    if (econ.mix) {
+      const mix = Object.fromEntries(Object.entries(econ.mix).filter(([id]) => !this.ban.has(id)));
+      // The player's own mix stays what they said: it does not grow into another build at the next tier.
+      strategy = { ...strategy, mix, thenAt2: undefined, thenAt3: undefined };
+    }
+    if (econ.expand === "now") strategy = { ...strategy, expandAt: 0, expandAgainAt: 0 };
     return {
       ai,
-      profile: liveProfile(this.profile, this.clock),
+      profile,
       table: this.table,
-      strategy: this.strategy,
+      strategy,
       enemy: this.enemyRead,
       clock: this.clock,
       armyFood: this.armyFood(),
@@ -356,12 +498,70 @@ export class AgentDriver {
     return out;
   }
 
-  private squad(u: SimUnit): number {
-    return this.squadOf.get(u.id) ?? 1;
+  /** The workers standing in a party — sent somewhere by the player's word (a scout). */
+  private partyPeons(): SimUnit[] {
+    const out: SimUnit[] = [];
+    for (const id of this.partyOf.keys()) {
+      const u = this.world.units.get(id);
+      if (u && u.owner === this.p.player && u.hp > 0 && u.isPeon && !isOffField(u)) out.push(u);
+    }
+    return out;
   }
 
-  private orderOf(squad: number): SquadOrder {
-    return this.orders.get(squad) ?? (squad === 1 ? { verb: "follow", place: "" } : { verb: "defend", place: "home" });
+  /** Everything the army pass drives: the fighters, and the workers in a party. */
+  private driven(): SimUnit[] {
+    return [...this.armyUnits(), ...this.partyPeons()];
+  }
+
+  /** The group a unit is in: its party; else its type's group when the type has an order or a
+   *  focus rule of its own; else the main army. */
+  private groupOf(u: SimUnit): string {
+    const party = this.partyOf.get(u.id);
+    if (party !== undefined) return String(party);
+    return this.orders.has(u.typeId) || this.focus.has(u.typeId) ? u.typeId : "1";
+  }
+
+  private static isParty(g: string): boolean {
+    return /^[2-9]$/.test(g);
+  }
+
+  /** A group's standing order. A type group with a focus rule and no order of its own does what
+   *  the main army does. */
+  private orderOf(g: string): SquadOrder {
+    const own = this.orders.get(g);
+    if (own) return own;
+    if (AgentDriver.isParty(g)) return { verb: "defend", place: "home" };
+    return this.orders.get("1") ?? { verb: "follow", place: "" };
+  }
+
+  private focusOf(g: string): Selector | null {
+    return this.focus.get(g) ?? (g !== "1" && !AgentDriver.isParty(g) ? this.focus.get("1") ?? null : null);
+  }
+
+  private nameOf(id: string): string {
+    return this.def(id)?.name ?? id;
+  }
+
+  /** A group in the player's words. */
+  private label(g: string, n?: number): string {
+    const count = n === undefined ? "" : ` ${n} 个`;
+    if (g === "1") return `主力${count}`;
+    if (AgentDriver.isParty(g)) return `${g} 队${count}`;
+    return `${this.nameOf(g)}${n === undefined ? "" : `×${n}`}`;
+  }
+
+  private placeZh(id: string): string {
+    const fixed: Record<string, string> = { home: "我方基地", enemy_base: "敌方基地", home_exp: "我方分矿", enemy_exp: "敌方分矿", mid: "地图中间" };
+    if (fixed[id]) return fixed[id];
+    const camp = /^camp(\d+)$/.exec(id);
+    if (camp) return `野怪点 ${camp[1]}`;
+    const mine = /^mine(\d+)$/.exec(id);
+    return mine ? `金矿 ${mine[1]}` : id;
+  }
+
+  private selZh(sel: Selector): string {
+    const kind = CLASS_ZH[sel.kind] ?? this.nameOf(sel.kind);
+    return sel.pick === "nearest" ? kind : `${PICK_ZH[sel.pick]}${kind}`;
   }
 
   /** The enemies this player can see right now: other players' units, and creeps. */
@@ -430,23 +630,70 @@ export class AgentDriver {
   }
 
   private armyPass(): void {
-    const units = this.armyUnits();
+    const units = this.driven();
     const live = new Set(units.map((u) => u.id));
     for (const id of this.issued.keys()) if (!live.has(id)) this.issued.delete(id);
-    for (const id of this.squadOf.keys()) if (!live.has(id)) this.squadOf.delete(id);
-    const bySquad = new Map<number, SimUnit[]>();
+    for (const id of this.partyOf.keys()) if (!live.has(id)) this.partyOf.delete(id);
+    this.tidyGroups(units);
+    const byGroup = new Map<string, SimUnit[]>();
     for (const u of units) {
-      const s = this.squad(u);
-      (bySquad.get(s) ?? bySquad.set(s, []).get(s)!).push(u);
+      const g = this.groupOf(u);
+      (byGroup.get(g) ?? byGroup.set(g, []).get(g)!).push(u);
     }
     const hero = this.hero();
     const seenAll = this.seen(true);
     const seenPlayers = seenAll.filter((u) => u.owner >= 0 && !u.isCreep);
-    for (const [squad, members] of bySquad) this.driveSquad(squad, members, hero, seenAll, seenPlayers);
+    // Spells first: a unit that is casting is left to finish (`driveGroup` skips it).
+    this.castPass(units, seenAll);
+    this.caster.pass(this.clock, { holdsPortal: () => false, home: this.place("home") ?? { x: 0, y: 0 } });
+    for (const [g, members] of byGroup) this.driveGroup(g, members, hero, seenAll, seenPlayers);
   }
 
-  private driveSquad(squad: number, members: SimUnit[], hero: SimUnit | null, seenAll: SimUnit[], seenPlayers: SimUnit[]): void {
-    let order = this.orderOf(squad);
+  /** Forget what stands on a group nobody is in any more: a party whose units fell, a type the
+   *  army no longer has. */
+  private tidyGroups(units: readonly SimUnit[]): void {
+    const used = new Set<string>(["1"]);
+    for (const u of units) {
+      const party = this.partyOf.get(u.id);
+      used.add(party !== undefined ? String(party) : u.typeId);
+    }
+    for (const g of [...this.orders.keys()]) if (!used.has(g)) this.orders.delete(g);
+    for (const g of [...this.focus.keys()]) if (!used.has(g)) this.focus.delete(g);
+    for (const g of [...this.sentHome]) if (!used.has(g)) this.sentHome.delete(g);
+  }
+
+  /**
+   * The player's spell rules ("the Raiders net their Archmage"): every unit of the type that
+   * can cast it right now (`SimWorld.castError`: mana, cooldown, the research it needs, Targets
+   * Allowed) casts it on the target the rule's selector picks near that unit. One unit per
+   * target at a time. A rule with no target is pressed by a unit that is fighting.
+   */
+  private castPass(units: readonly SimUnit[], seenAll: readonly SimUnit[]): void {
+    for (const [id, until] of this.castClaim) if (until <= this.clock) this.castClaim.delete(id);
+    for (const rule of this.casts.values()) {
+      for (const u of units) {
+        if (u.typeId !== rule.type || u.order === "cast") continue;
+        if (!rule.sel) {
+          if (!this.attackTarget(u) || this.world.castError(u.id, rule.code, 0, u.x, u.y) !== null) continue;
+          this.p.host.execute(this.p.player, { c: "cast", unitId: u.id, code: rule.code, targetId: 0, x: u.x, y: u.y, queued: false });
+          continue;
+        }
+        const pool = seenAll.filter((f) => !this.castClaim.has(`${rule.code}:${f.id}`) && this.world.castError(u.id, rule.code, f.id) === null);
+        const target = this.pick(rule.sel, pool, u.x, u.y, CAST_SIGHT);
+        if (!target) continue;
+        if (this.p.host.execute(this.p.player, { c: "cast", unitId: u.id, code: rule.code, targetId: target.id, x: 0, y: 0, queued: false })) {
+          this.castClaim.set(`${rule.code}:${target.id}`, this.clock + CAST_CLAIM_SECS);
+          this.issued.delete(u.id);
+        }
+      }
+    }
+  }
+
+  private driveGroup(g: string, all: SimUnit[], hero: SimUnit | null, seenAll: SimUnit[], seenPlayers: SimUnit[]): void {
+    // A unit in the middle of a spell is left to finish it.
+    const members = all.filter((u) => u.order !== "cast");
+    if (members.length === 0) return;
+    let order = this.orderOf(g);
     const cx = members.reduce((s, u) => s + u.x, 0) / members.length;
     const cy = members.reduce((s, u) => s + u.y, 0) / members.length;
     const home = this.place("home")!;
@@ -457,14 +704,14 @@ export class AgentDriver {
       const hp = members.reduce((s, u) => s + u.hp, 0) / Math.max(1, members.reduce((s, u) => s + u.maxHp, 0));
       if (hp < HARASS_RETREAT) {
         order = { verb: "retreat", place: "home" };
-        this.orders.set(squad, order);
-        this.sentHome.add(squad);
-        this.p.show(`${squad}队骚扰时残血，已撤回基地`);
+        this.orders.set(g, order);
+        this.sentHome.add(g);
+        this.p.show(`${this.label(g)}骚扰时残血，已撤回基地`);
       }
     }
 
-    // A focus rule outranks the squad's own order, except when it is told to walk away.
-    const sel = this.focus.get(squad);
+    // A focus rule outranks the group's own order, except when it is told to walk away.
+    const sel = this.focusOf(g);
     if (sel && order.verb !== "retreat" && order.verb !== "move") {
       const target = this.pick(sel, seenAll, cx, cy, SQUAD_SIGHT);
       if (target) {
@@ -478,7 +725,7 @@ export class AgentDriver {
     switch (order.verb) {
       case "follow": {
         const h = hero!;
-        // The hero's fight is the squad's: a player's unit near it always; a creep only when the
+        // The hero's fight is the group's: a player's unit near it always; a creep only when the
         // hero itself is fighting (walking past a sleeping camp must not wake it).
         const heroFighting = h.order === "attack" || h.order === "attackmove" || h.inCombat;
         const threat = this.pick({ kind: "any", pick: "nearest" }, heroFighting ? seenAll : seenPlayers, h.x, h.y, ENGAGE_RANGE);
@@ -515,6 +762,8 @@ export class AgentDriver {
       case "hold":
         for (const u of members) this.issue(u, "hold", { c: "order", unitId: u.id, order: { kind: "hold" }, queued: false }, false);
         return;
+      case "rejoin":
+        return; // never stands: `apply` dissolves the group instead
     }
   }
 
@@ -528,133 +777,387 @@ export class AgentDriver {
   // ======================================================================================
 
   /** Take the agent_engine's intents. Each part is checked on its own: what cannot be carried
-   *  out is refused with a reason, which is shown to the PLAYER and handed back in the `ack`
-   *  for the log — the execution engine's half of "the target does not exist" (design.md §2,
-   *  §5). The model is not told: it is not asked again about an instruction it got wrong. */
-  apply(intents: Intents): { applied: string[]; rejected: string[] } {
+   *  out is refused with a reason — the execution engine's half of "the target does not exist"
+   *  (design.md §2, §5).
+   *
+   *  What the player is TOLD is written here, from what was done (`told`), and not by the
+   *  model: in a real match the model's own line said "the catapults are attacking their base"
+   *  while the order had gone to five Berserkers — 22 of 31 failed instructions were reported
+   *  to the player as done. The model's `say` is shown only when it changed nothing (an answer,
+   *  a question back). The model is not told any of this: it is not asked again about an
+   *  instruction it got wrong. */
+  apply(intents: Intents): { applied: string[]; rejected: string[]; told: string[] } {
     const applied: string[] = [];
     const rejected: string[] = [];
+    const told: string[] = [];
+    const ok = (what: string, text: string): void => {
+      applied.push(what);
+      told.push(`✓ ${text}`);
+    };
     const bad = (what: string, why: string): void => {
       rejected.push(`${what}: ${why}`);
-      this.p.show(`没做成 ${what}：${why}`);
+      told.push(`✗ ${why}`);
     };
+    const selError = (sel: Selector): string | null =>
+      !PICKS.includes(sel.pick) ? `没有「${sel.pick}」这个条件`
+        : !(CLASSES as readonly string[]).includes(sel.kind) && !this.def(sel.kind) ? `没有「${sel.kind}」这个类型或类别` : null;
 
     if (intents.macro !== undefined) {
       if (intents.macro === "auto" || intents.macro === "hold") {
         this.macro = intents.macro;
-        applied.push(`M ${intents.macro}`);
-      } else bad(`M ${String(intents.macro)}`, "只能是 auto 或 hold");
+        ok(`M ${intents.macro}`, intents.macro === "auto" ? "运营恢复自动" : "运营暂停花钱：只采集，你点名要的仍会造");
+      } else bad(`M ${String(intents.macro)}`, "运营模式只能是 auto 或 hold");
     }
 
     for (const [id, n] of Object.entries(intents.want ?? {})) {
       const def = this.def(id);
-      if (!def) bad(`W ${id}`, "没有这个类型");
-      else if (def.isHero) bad(`W ${id}`, "英雄归玩家，不能造");
-      else if (!Number.isFinite(n) || n < 0) bad(`W ${id} ${n}`, "数量不对");
-      else if (!this.ai.makeable(id)) bad(`W ${id}`, "我方种族造不了");
-      else {
-        if (n === 0) this.want.delete(id);
-        else this.want.set(id, Math.floor(n));
-        applied.push(`W ${id} ${n}`);
+      const what = `W ${id} ${n === "auto" ? "-" : n}`;
+      if (!def) bad(what, `没有「${id}」这个类型`);
+      else if (def.isHero) bad(what, "英雄归你，我不能造");
+      else if (!this.isOurs(id)) bad(what, `${def.name}不是我方能造的`);
+      else if (n === "auto") {
+        this.want.delete(id);
+        this.ban.delete(id);
+        ok(what, `${def.name}恢复默认`);
+      } else if (!Number.isFinite(n) || n < 0) bad(what, "数量不对");
+      else if (n === 0) {
+        this.want.delete(id);
+        this.ban.add(id);
+        const k = this.cancelMaking(id);
+        ok(what, `不再造${def.name}${k ? `，取消了在建或排队的 ${k} 个` : ""}`);
+      } else {
+        this.ban.delete(id);
+        this.want.set(id, Math.floor(n));
+        ok(what, `${def.name}至少 ${Math.floor(n)} 个${this.ai.techMeets(id) ? "" : "（前置还没满足，满足后开造）"}`);
       }
     }
 
-    for (const s of intents.squads ?? []) {
-      if (!Number.isInteger(s.squad) || s.squad < 1 || s.squad > 9) {
-        bad(`S ${s.squad}`, "队号只能是 1 到 9");
-        continue;
-      }
-      const army = this.armyUnits();
-      if (s.take === "none") {
-        for (const u of army) if (this.squad(u) === s.squad) this.squadOf.delete(u.id);
-        this.orders.delete(s.squad);
-        this.focus.delete(s.squad);
-        applied.push(`S ${s.squad} none`);
-      } else if (s.take === "all") {
-        for (const u of army) this.squadOf.set(u.id, s.squad);
-        // Everybody is in this squad now: the others' orders have nobody left to carry them out.
-        for (const other of [...this.orders.keys()]) if (other !== s.squad) this.orders.delete(other);
-        for (const other of [...this.focus.keys()]) if (other !== s.squad) this.focus.delete(other);
-        applied.push(`S ${s.squad} all`);
+    const e = intents.econ;
+    if (e?.expand !== undefined) {
+      if (e.expand === "off") {
+        this.econ.expand = "off";
+        ok("E expand off", `不开分矿${this.cancelExpansion() ? "，在建的分基地已取消" : ""}`);
+      } else if (e.expand === "now") {
+        this.econ.expand = "now";
+        this.hallsAtNow = this.hallCount();
+        ok("E expand now", "开分矿：钱够、矿点没有敌人时动工");
+      } else if (e.expand === "auto") {
+        this.econ.expand = "auto";
+        for (const k of [...this.proposed.keys()]) if (k.startsWith("expand")) this.proposed.delete(k);
+        ok("E expand auto", "开分矿按默认时机，动工前我会先提议");
+      } else bad(`E expand ${String(e.expand)}`, "开分矿只能是 now、off 或 auto");
+    }
+    if (e?.tech !== undefined) {
+      if (e.tech === "auto") {
+        this.econ.tech = "auto";
+        ok("E tech auto", "升本按默认时机，升之前我会先提议");
+      } else if (e.tech === 1 || e.tech === 2 || e.tech === 3) {
+        this.econ.tech = e.tech;
+        ok(`E tech ${e.tech}`, e.tech === 1 ? "不升本" : `科技升到 ${e.tech} 本为止`);
+      } else bad(`E tech ${String(e.tech)}`, "科技只能是 1、2、3 或 auto");
+    }
+    if (e?.army !== undefined) {
+      if (e.army === "on" || e.army === "off") {
+        this.econ.army = e.army;
+        ok(`E army ${e.army}`, e.army === "on" ? "恢复自动造兵" : "停止自动造兵（你点名要的仍会造）");
+      } else bad(`E army ${String(e.army)}`, "自动造兵只能是 on 或 off");
+    }
+    if (e?.mix !== undefined) {
+      if (e.mix === "auto") {
+        this.econ.mix = null;
+        ok("E mix auto", "自动造兵恢复默认配比");
       } else {
-        for (const [type, n] of Object.entries(s.take)) {
-          // Already in the squad counts; the rest come out of squad 1, the nearest to the
-          // squad's own middle first so a harass party is not assembled from across the map.
-          const inSquad = army.filter((u) => u.typeId === type && this.squad(u) === s.squad);
-          const free = army.filter((u) => u.typeId === type && this.squad(u) === 1);
-          const need = Math.floor(n) - inSquad.length;
-          if (need <= 0) {
-            applied.push(`S ${s.squad} ${type} ${n}`);
-            continue;
-          }
-          if (free.length === 0) {
-            bad(`S ${s.squad} ${type} ${n}`, `1 队里没有 ${type}`);
-            continue;
-          }
-          const anchor = inSquad[0] ?? free[0];
-          free.sort((a, b) => Math.hypot(a.x - anchor.x, a.y - anchor.y) - Math.hypot(b.x - anchor.x, b.y - anchor.y) || a.id - b.id);
-          const taken = free.slice(0, need);
-          for (const u of taken) this.squadOf.set(u.id, s.squad);
-          if (taken.length < need) this.p.show(`${s.squad}队：${this.def(type)?.name ?? type}只有 ${inSquad.length + taken.length} 个，不够 ${n} 个`);
-          applied.push(`S ${s.squad} ${type} ${inSquad.length + taken.length}`);
+        const wrong = Object.entries(e.mix).find(([id, w]) => {
+          const d = this.def(id);
+          return !d || !this.isOurs(id) || d.isHero || d.isBuilding || id === this.table.worker || !(w > 0);
+        });
+        if (wrong || Object.keys(e.mix).length === 0) bad("E mix", wrong ? `「${wrong[0]}」不能放进造兵配比` : "配比是空的");
+        else {
+          this.econ.mix = { ...e.mix };
+          for (const id of Object.keys(e.mix)) this.ban.delete(id);
+          ok(`E mix ${Object.entries(e.mix).map(([id, w]) => `${id} ${w}`).join(" ")}`,
+            `自动造兵按 ${Object.entries(e.mix).map(([id, w]) => `${this.nameOf(id)} ${w}`).join("、")} 的比例出`);
         }
       }
     }
 
-    // A squad given an order, dissolved or merged is no longer "sent home by this engine".
-    for (const s of intents.squads ?? []) if (s.take === "none" || s.take === "all") this.sentHome.clear();
-    for (const o of intents.orders ?? []) this.sentHome.delete(o.squad);
-
     for (const o of intents.orders ?? []) {
-      const what = `A ${o.squad} ${o.verb}${o.place ? ` ${o.place}` : ""}`;
-      if (!Number.isInteger(o.squad) || o.squad < 1 || o.squad > 9) bad(what, "队号只能是 1 到 9");
-      else if (!VERBS.includes(o.verb)) bad(what, "没有这个动作");
-      else if (o.verb === "follow" || o.verb === "retreat" || o.verb === "hold") {
-        this.orders.set(o.squad, { verb: o.verb, place: o.verb === "retreat" ? "home" : "" });
-        applied.push(what);
-      } else if (!o.place && o.verb === "defend") {
-        this.orders.set(o.squad, { verb: "defend", place: "home" });
-        applied.push(what);
-      } else if (!o.place || !this.place(o.place)) bad(what, "没有这个地点");
-      else {
-        this.orders.set(o.squad, { verb: o.verb, place: o.place });
-        applied.push(what);
+      const what = `A ${o.who} ${o.verb}${o.place ? ` ${o.place}` : ""}`;
+      if (!VERBS.includes(o.verb)) {
+        bad(what, `没有「${o.verb}」这个动作`);
+        continue;
       }
+      const needsPlace = o.verb === "attack" || o.verb === "move" || o.verb === "harass";
+      if ((needsPlace || (o.place && o.verb === "defend")) && !(o.place && this.place(o.place))) {
+        bad(what, o.place ? `没有「${o.place}」这个地点` : `${VERB_ZH[o.verb]}要说去哪`);
+        continue;
+      }
+      const who = this.resolveWho(o.who, "order");
+      if ("err" in who) {
+        bad(what, who.err);
+        continue;
+      }
+      if (o.verb === "rejoin") {
+        if (who.g === "1") ok(what, o.who === "all" ? "所有分队归队，并回主力" : "主力没有变化");
+        else {
+          this.dissolve(who.g);
+          ok(what, `${who.label}归队`);
+        }
+        continue;
+      }
+      const place = o.verb === "retreat" ? "home" : o.verb === "defend" ? o.place || "home" : needsPlace ? o.place! : "";
+      this.orders.set(who.g, { verb: o.verb, place });
+      this.sentHome.delete(who.g);
+      ok(what, `${who.label} → ${VERB_ZH[o.verb]}${place && o.verb !== "retreat" ? ` ${this.placeZh(place)}` : ""}`);
     }
 
     for (const f of intents.focus ?? []) {
-      const what = `F ${f.squad} ${f.sel ? `${f.sel.pick} ${f.sel.kind}` : "-"}`;
-      if (!Number.isInteger(f.squad) || f.squad < 1 || f.squad > 9) bad(what, "队号只能是 1 到 9");
-      else if (!f.sel) {
-        this.focus.delete(f.squad);
-        applied.push(what);
-      } else if (!PICKS.includes(f.sel.pick)) bad(what, "没有这个条件");
-      else if (!(CLASSES as readonly string[]).includes(f.sel.kind) && !this.def(f.sel.kind)) bad(what, "没有这个类型或类别");
-      else {
-        this.focus.set(f.squad, { kind: f.sel.kind, pick: f.sel.pick });
-        applied.push(what);
+      const what = `F ${f.who} ${f.sel ? `${f.sel.pick} ${f.sel.kind}` : "-"}`;
+      const wrong = f.sel ? selError(f.sel) : null;
+      if (wrong) {
+        bad(what, wrong);
+        continue;
       }
+      let groups: string[];
+      let label: string;
+      if (f.who === "all") {
+        // Everybody: the main army (which the type groups follow) and every party.
+        for (const g of [...this.focus.keys()]) this.focus.delete(g);
+        groups = ["1", ...new Set([...this.partyOf.values()].map(String))];
+        label = "全军";
+      } else {
+        const who = this.resolveWho(f.who, "focus");
+        if ("err" in who) {
+          bad(what, who.err);
+          continue;
+        }
+        groups = [who.g];
+        label = who.label;
+      }
+      for (const g of groups) {
+        if (f.sel) this.focus.set(g, { kind: f.sel.kind, pick: f.sel.pick });
+        else this.focus.delete(g);
+      }
+      ok(what, f.sel ? `${label}集火${this.selZh(f.sel)}` : `${label}取消集火`);
     }
 
-    if (intents.say) {
+    for (const c of intents.cast ?? []) {
+      const def = this.def(c.type);
+      const what = `C ${c.type} ${c.code}${c.off ? " -" : c.sel ? ` ${c.sel.pick} ${c.sel.kind}` : ""}`;
+      if (!def || !this.isOurs(c.type) || def.isHero || def.isBuilding) {
+        bad(what, def?.isHero ? "英雄的技能由你自己放" : `「${c.type}」不是我方的兵种`);
+        continue;
+      }
+      const ab = this.spellsOf(def).find((a) => a.code === c.code || a.id === c.code || a.name === c.code);
+      if (!ab) {
+        bad(what, `${def.name}没有「${c.code}」这个技能`);
+        continue;
+      }
+      const key = `${c.type}:${ab.code}`;
+      if (c.off) {
+        this.casts.delete(key);
+        ok(what, `${def.name}不再按你的要求放${ab.name}`);
+        continue;
+      }
+      if (ab.target === "point") {
+        bad(what, `${ab.name}要指定地点，我还不会放`);
+        continue;
+      }
+      if (ab.target === "unit" && !c.sel) {
+        bad(what, `${ab.name}要说对谁放`);
+        continue;
+      }
+      const wrong = ab.target === "unit" && c.sel ? selError(c.sel) : null;
+      if (wrong) {
+        bad(what, wrong);
+        continue;
+      }
+      const sel = ab.target === "unit" ? c.sel : null;
+      this.casts.set(key, { type: c.type, code: ab.code, sel });
+      const have = this.armyUnits().filter((u) => u.typeId === c.type);
+      // The sim refuses SILENTLY ("") a spell whose button is not on the card yet — the research
+      // it needs. Every other refusal (no target, no mana, cooling down) passes by itself.
+      const able = have.some((u) => this.world.castError(u.id, ab.code, 0, u.x, u.y) !== "");
+      const note = !have.length ? `（现在还没有${def.name}）` : able ? "" : `（现在还放不了，多半是${ab.name}还没研究；能放之后自动生效）`;
+      ok(what, `${def.name}${sel ? `看到${this.selZh(sel)}就放${ab.name}` : `交战时放${ab.name}`}${note}`);
+    }
+
+    // The outcome is the adjutant's reply. The model's own line only when it changed nothing.
+    if (told.length) this.p.show(told.join("；").slice(0, 400));
+    else if (intents.say) {
       this.p.show(String(intents.say).slice(0, 200));
       applied.push("say");
     }
     // An order changed: every unit is looked at afresh on the next pass.
     if (applied.length) this.issued.clear();
-    return { applied, rejected };
+    return { applied, rejected, told };
+  }
+
+  private oursSet: Set<string> | null = null;
+  /** Is this a type our race makes? */
+  private isOurs(id: string): boolean {
+    this.oursSet ??= new Set(this.p.host.registry.byRace(this.ai.race).map((d) => d.id));
+    return this.oursSet.has(id) && this.ai.makeable(id);
+  }
+
+  /** The spells a unit type can be TOLD to cast: on its sheet, not passive, with a button. */
+  private spellsOf(def: UnitDef): AbilityDef[] {
+    const out: AbilityDef[] = [];
+    for (const id of def.abilities) {
+      const a = this.p.host.abilities.get(id);
+      if (a && a.target !== "passive" && !a.buttonHidden && !a.isItem && a.name) out.push(a);
+    }
+    return out;
+  }
+
+  /**
+   * WHO an order or a focus rule is for → the group it stands on.
+   *
+   *   1 | main      the main army: every unit with no group of its own
+   *   all           everybody: every party and type group is dissolved into the main army
+   *   2..9          a party that exists
+   *   <type>        every unit of the type, now and later (taken out of any party)
+   *   <type>:<n>    n units of the type, made a party; a worker type may only be named this way
+   *   hurt          the units under `HURT_PCT` of their life right now, made a party
+   *
+   * A focus rule makes no party and takes nobody out of one.
+   */
+  private resolveWho(who: string, why: "order" | "focus"): { g: string; label: string } | { err: string } {
+    const army = this.armyUnits();
+    if (who === "1" || who === "main") return { g: "1", label: this.label("1", army.filter((u) => this.groupOf(u) === "1").length) };
+    if (who === "all") {
+      this.partyOf.clear();
+      for (const g of [...this.orders.keys()]) if (g !== "1") this.orders.delete(g);
+      for (const g of [...this.focus.keys()]) if (g !== "1") this.focus.delete(g);
+      this.sentHome.clear();
+      return { g: "1", label: `全军 ${army.length} 个` };
+    }
+    if (AgentDriver.isParty(who)) {
+      const n = [...this.partyOf.values()].filter((p) => String(p) === who).length;
+      return n ? { g: who, label: this.label(who, n) } : { err: `没有 ${who} 队` };
+    }
+    const full = "分队已经用满了（2 到 9 队），先让一些归队";
+    if (who === "hurt") {
+      if (why === "focus") return { err: "集火要下给主力、已有的分队或某个兵种" };
+      const hurt = army.filter((u) => u.hp / Math.max(1, u.maxHp) < HURT_PCT);
+      if (!hurt.length) return { err: "现在没有残血的单位（血量低于一半）" };
+      const party = this.newParty(hurt);
+      return party ? { g: String(party), label: `残血的 ${hurt.length} 个单位（编为 ${party} 队）` } : { err: full };
+    }
+    const [type, count] = who.split(":");
+    const def = this.def(type);
+    if (!def || !this.isOurs(type) || def.isHero || def.isBuilding) {
+      return { err: def?.isHero ? "英雄归你自己操作" : `「${who}」不是我方的兵种、分队，也不是 all、hurt` };
+    }
+    const worker = type === this.table.worker;
+    if (count === undefined) {
+      if (worker) return { err: `${def.name}要说几个，比如 ${type}:1` };
+      const mine = army.filter((u) => u.typeId === type && (why === "order" || !this.partyOf.has(u.id)));
+      if (!mine.length) return { err: `现在没有${def.name}` };
+      if (why === "order") for (const u of mine) this.partyOf.delete(u.id);
+      return { g: type, label: this.label(type, mine.length) };
+    }
+    const n = Number(count);
+    if (why === "focus" || !Number.isInteger(n) || n < 1) return { err: why === "focus" ? "集火要下给主力、已有的分队或某个兵种" : `「${who}」的数量不对` };
+    const free = worker ? this.freePeons() : army.filter((u) => u.typeId === type && !this.partyOf.has(u.id));
+    if (!free.length) return { err: `现在没有可以抽调的${def.name}` };
+    // The nearest to one another, so a party is not assembled from across the map.
+    const anchor = free[0];
+    if (!worker) free.sort((a, b) => Math.hypot(a.x - anchor.x, a.y - anchor.y) - Math.hypot(b.x - anchor.x, b.y - anchor.y) || a.id - b.id);
+    const taken = free.slice(0, n);
+    const party = this.newParty(taken);
+    if (!party) return { err: full };
+    return { g: String(party), label: `${def.name}×${taken.length}（编为 ${party} 队${taken.length < n ? "，只有这么多" : ""}）` };
+  }
+
+  /** The workers free to be sent somewhere: not building, not inside a mine, not already sent.
+   *  A lumber worker first — taking one off the gold costs more. */
+  private freePeons(): SimUnit[] {
+    const out: SimUnit[] = [];
+    for (const u of this.world.units.values()) {
+      if (u.owner !== this.p.player || u.hp <= 0 || !u.isPeon || isOffField(u) || this.partyOf.has(u.id)) continue;
+      if (u.constructing !== 0 || u.buildPending || u.inMine) continue;
+      out.push(u);
+    }
+    const rank = (u: SimUnit): number => (u.resKind === "lumber" ? 0 : u.resKind === "gold" ? 2 : 1);
+    return out.sort((a, b) => rank(a) - rank(b) || a.id - b.id);
+  }
+
+  /** Make `units` a party under the lowest free number; 0 when 2..9 are all in use. */
+  private newParty(units: readonly SimUnit[]): number {
+    const used = new Set(this.partyOf.values());
+    for (let p = 2; p <= 9; p++) {
+      if (used.has(p)) continue;
+      for (const u of units) this.partyOf.set(u.id, p);
+      this.orders.delete(String(p));
+      this.focus.delete(String(p));
+      return p;
+    }
+    return 0;
+  }
+
+  /** A group goes back into the main army (a worker party back to work). */
+  private dissolve(g: string): void {
+    if (AgentDriver.isParty(g)) for (const [id, p] of [...this.partyOf]) if (String(p) === g) this.partyOf.delete(id);
+    this.orders.delete(g);
+    this.focus.delete(g);
+    this.sentHome.delete(g);
+  }
+
+  /** Cancel what is being built or trained of a type; how many. */
+  private cancelMaking(type: string): number {
+    let n = 0;
+    for (const u of [...this.world.units.values()]) {
+      if (u.owner !== this.p.player || u.hp <= 0 || !u.building) continue;
+      if (u.typeId === type && u.building.constructionLeft > 0) {
+        if (this.p.host.execute(this.p.player, { c: "cancelbuild", buildingId: u.id })) n++;
+        continue;
+      }
+      for (let i = u.building.queue.length - 1; i >= 0; i--) {
+        if (u.building.queue[i].unitId !== type) continue;
+        if (this.p.host.execute(this.p.player, { c: "canceltrain", buildingId: u.id, index: i })) n++;
+      }
+    }
+    return n;
+  }
+
+  private hallsAtNow = 0;
+  private hallCount(): number {
+    let n = 0;
+    for (const u of this.world.units.values()) {
+      if (u.owner === this.p.player && u.hp > 0 && u.building && (this.table.halls as readonly string[]).includes(u.typeId)) n++;
+    }
+    return n;
+  }
+
+  /** `E expand off`: a hall still going up beside a second mine is cancelled. */
+  private cancelExpansion(): number {
+    const [t1] = this.table.halls;
+    if (this.halls().length < 1) return 0;
+    let n = 0;
+    for (const u of [...this.world.units.values()]) {
+      if (u.owner !== this.p.player || u.hp <= 0 || u.typeId !== t1 || !u.building || u.building.constructionLeft <= 0) continue;
+      if (this.p.host.execute(this.p.player, { c: "cancelbuild", buildingId: u.id })) n++;
+    }
+    return n;
   }
 
   /** The standing intents in one line, for the overlay. */
   summary(): string {
-    const parts = [`运营 ${this.macro}`];
-    const squads = new Set<number>([1, ...this.orders.keys(), ...this.squadOf.values()]);
-    for (const s of [...squads].sort((a, b) => a - b)) {
-      const o = this.orderOf(s);
-      const f = this.focus.get(s);
-      parts.push(`${s}队 ${o.verb}${o.place ? ` ${o.place}` : ""}${f ? ` 集火(${f.pick} ${f.kind})` : ""}`);
+    const parts = [`运营 ${this.macro === "auto" ? "自动" : "暂停花钱"}`];
+    if (this.econ.expand !== "auto") parts.push(this.econ.expand === "off" ? "不开矿" : "开分矿");
+    if (this.econ.tech !== "auto") parts.push(`最高 ${this.econ.tech} 本`);
+    if (this.econ.army === "off") parts.push("不自动造兵");
+    if (this.econ.mix) parts.push(`配比 ${Object.entries(this.econ.mix).map(([id, w]) => `${this.nameOf(id)}${w}`).join(" ")}`);
+    const groups = new Set<string>(["1", ...this.orders.keys(), ...this.focus.keys(), ...[...this.partyOf.values()].map(String)]);
+    for (const g of [...groups].sort()) {
+      const o = this.orderOf(g);
+      const f = this.focusOf(g);
+      parts.push(`${this.label(g)} ${VERB_ZH[o.verb]}${o.place && o.verb !== "retreat" ? ` ${this.placeZh(o.place)}` : ""}${f ? ` 集火${this.selZh(f)}` : ""}`);
     }
-    if (this.want.size) parts.push(`需求 ${[...this.want].map(([id, n]) => `${this.def(id)?.name ?? id}×${n}`).join(" ")}`);
+    for (const c of this.casts.values()) parts.push(`${this.nameOf(c.type)}放${this.p.host.abilities.get(c.code)?.name ?? c.code}`);
+    if (this.want.size) parts.push(`需求 ${[...this.want].map(([id, n]) => `${this.nameOf(id)}×${n}`).join(" ")}`);
+    if (this.ban.size) parts.push(`不造 ${[...this.ban].map((id) => this.nameOf(id)).join(" ")}`);
     return parts.join(" · ");
   }
 
@@ -674,6 +1177,10 @@ export class AgentDriver {
     this.macroT = MACRO_PERIOD;
     this.armyT = ARMY_PERIOD;
     this.p.show("副官已就位：除英雄外的单位由我指挥。");
+    // design.md §1: at the summons the adjutant asks how to play, with a recommendation; with
+    // no answer the default opening is played.
+    const mix = Object.entries(this.strategy.mix).sort((a, b) => b[1] - a[1]).map(([id]) => this.nameOf(id)).join("、");
+    this.p.show(`这把怎么打？默认：主要出${mix}，升本和开分矿之前我会先提议。你可以直接说，比如「以猎头为主」「攀三本」「不开矿」「先别造兵」；不说就按默认。`);
     void this.embody();
     return true;
   }
@@ -858,7 +1365,29 @@ export class AgentDriver {
     const d = this.def(id);
     if (!d) return null;
     const kind = d.isHero ? "hero" : d.isBuilding ? "building" : d.classification.includes("peon") ? "worker" : "unit";
-    return { name: d.name, kind, food: d.foodUsed, gold: d.goldCost, lumber: d.lumberCost };
+    const spells = kind === "unit" ? this.spellsOf(d).map((a) => ({ code: a.code, name: a.name, target: a.target === "unit" ? "unit" as const : a.target === "point" ? "point" as const : "none" as const })) : [];
+    return { name: d.name, kind, food: d.foodUsed, gold: d.goldCost, lumber: d.lumberCost, ...(spells.length ? { spells } : {}) };
+  }
+
+  /** What the enemy's races make, by name: the player says "their Archmage" before one has been
+   *  seen, and the lobby has told them the race. Names only — nothing here says what the enemy
+   *  HAS. */
+  foes(): Record<string, { name: string; kind: CatalogEntry["kind"] }> {
+    const out: Record<string, { name: string; kind: CatalogEntry["kind"] }> = {};
+    for (const s of this.p.starts) {
+      if (s.player === this.p.player || this.p.host.coAllied(this.p.player, s.player)) continue;
+      const race = this.p.host.playerRace(s.player);
+      if (!race) continue;
+      for (const d of this.p.host.registry.byRace(race)) {
+        // What the race's tech tree makes, as for our own catalog: without this the list held
+        // 108 names for the Human, campaign heroes among them, and the model wrote Antonidas's
+        // code for "their Archmage".
+        if (!this.ai.makeable(d.id)) continue;
+        const e = this.catalogEntry(d.id);
+        if (e && e.name) out[d.id] = { name: e.name, kind: e.kind };
+      }
+    }
+    return out;
   }
 
   /** Everything this race makes — what `want` may name. Asked for once per connection, so it
@@ -907,6 +1436,10 @@ export class AgentDriver {
         }
         for (const job of u.building.queue) making.set(job.unitId, (making.get(job.unitId) ?? 0) + 1);
         types.add(u.typeId);
+      } else if (u.isPeon && this.partyOf.has(u.id)) {
+        // A worker the player sent somewhere: listed with the party it is, not with the economy.
+        army.push({ ...this.view(u), g: this.groupOf(u) });
+        types.add(u.typeId);
       } else if (u.isPeon) {
         peons.total++;
         if (u.constructing !== 0 || u.buildPending || u.order === "repair") peons.build++;
@@ -914,7 +1447,7 @@ export class AgentDriver {
         else if (u.resKind === "lumber") peons.wood++;
         else peons.idle++;
       } else if (!u.isHero && !isOffField(u) && !u.ward && !u.locust && !this.isAdjutant(u)) {
-        army.push({ ...this.view(u), sq: this.squad(u) });
+        army.push({ ...this.view(u), g: this.groupOf(u) });
         types.add(u.typeId);
       }
     }
@@ -938,10 +1471,11 @@ export class AgentDriver {
       wantBlocked[id] = this.p.host.tech.requirements(id).map((r) => r.tech);
       for (const r of wantBlocked[id]) types.add(r);
     }
-    const squads = new Map<number, number>();
-    for (const a of army) squads.set(a.sq, (squads.get(a.sq) ?? 0) + 1);
-    for (const s of this.orders.keys()) if (!squads.has(s)) squads.set(s, 0);
-    if (!squads.has(1)) squads.set(1, 0);
+    const groups = new Map<string, number>([["1", 0]]);
+    for (const a of army) groups.set(a.g, (groups.get(a.g) ?? 0) + 1);
+    for (const c of this.casts.values()) types.add(c.type);
+    for (const id of this.ban) types.add(id);
+    for (const id of Object.keys(this.econ.mix ?? {})) types.add(id);
     const food = this.p.food();
     const state: AgentState & { names?: Record<string, CatalogEntry> } = {
       t: Math.round(this.clock),
@@ -967,10 +1501,14 @@ export class AgentDriver {
       macro: this.macro,
       want: Object.fromEntries(this.want),
       wantBlocked,
-      squads: [...squads].sort((a, b) => a[0] - b[0]).map(([squad, n]) => {
-        const o = this.orderOf(squad);
-        return { squad, n, verb: o.verb, place: o.place, focus: this.focus.get(squad) ?? null, sentHome: this.sentHome.has(squad) };
+      groups: [...groups].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([id, n]) => {
+        const o = this.orderOf(id);
+        return { id, n, verb: o.verb, place: o.place, focus: this.focusOf(id), sentHome: this.sentHome.has(id) };
       }),
+      econ: { ...this.econ, mix: this.econ.mix ? { ...this.econ.mix } : null },
+      ban: [...this.ban].sort(),
+      casts: [...this.casts.values()].map((c) => ({ ...c })),
+      proposals: this.pending(),
       hurt,
       mineGold: Math.floor(ai.goldOwned()),
       said: this.said,

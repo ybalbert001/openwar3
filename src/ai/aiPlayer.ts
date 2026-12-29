@@ -616,6 +616,22 @@ export class AiPlayer {
     this.buildList = [];
   }
 
+  /** What a row for `id` would be charged right now — `rowCost`, so a tier-up is priced as the
+   *  upgrade it is and not as the whole building. OURS (the WC3 agent). */
+  priceOf(id: string): { gold: number; lumber: number } | null {
+    const def = this.host.registry.get(id);
+    return def ? this.rowCost(def, id, -1) : null;
+  }
+
+  /** Take rows out of the build array before `runBuildLoop` pays for them; how many went. OURS
+   *  (the WC3 agent, src/agent/exec.ts): a row the player has not agreed to — a second town, the
+   *  next hall tier, a type they said not to make — is held back there. */
+  dropBuildRows(drop: (row: { readonly type: number; readonly qty: number; readonly item: string }) => boolean): number {
+    const before = this.buildList.length;
+    this.buildList = this.buildList.filter((row) => !drop(row));
+    return before - this.buildList.length;
+  }
+
   /** `SetBuildAll(t, qty, id, town)` — the one push every setter below goes through.
    *
    *  …and the one place a row for something this EDITION does not have is dropped (`makeable`),

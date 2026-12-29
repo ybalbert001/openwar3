@@ -27,9 +27,12 @@ export type Verb =
   /** Attack-move to a place, go for the workers there, come home when the squad is badly hurt. */
   | "harass"
   /** Hold position. */
-  | "hold";
+  | "hold"
+  /** Not a standing order: the group is dissolved and its units go back to the main army (a
+   *  worker back to work). */
+  | "rejoin";
 
-export const VERBS: readonly Verb[] = ["follow", "attack", "move", "defend", "retreat", "harass", "hold"];
+export const VERBS: readonly Verb[] = ["follow", "attack", "move", "defend", "retreat", "harass", "hold", "rejoin"];
 
 /** How ONE target is picked out of what a squad can see. The model names the condition; the
  *  execution engine does the arithmetic (design.md §5: a 30B model cannot find a minimum). */
@@ -46,19 +49,44 @@ export interface Selector {
   pick: Pick;
 }
 
+/** The economy's switches — what the player may decide about the default build
+ *  (design.md §1: a second town and the next tier are theirs to refuse). */
+export interface Econ {
+  /** A second town: `auto` = at the build's own time, proposed first; `off` = never (one going
+   *  up is cancelled); `now` = as soon as it can be afforded. */
+  expand: "auto" | "off" | "now";
+  /** The highest hall tier to go to; `auto` = the build's own, each step proposed first. */
+  tech: 1 | 2 | 3 | "auto";
+  /** Does the plan train an army by itself? (`off`: only what `want` names is made.) */
+  army: "on" | "off";
+  /** The army the plan trains, as shares by type; null = the build's own. */
+  mix: Record<string, number> | null;
+}
+
+/**
+ * WHO an order is for, as the model writes it — a selection condition, like a focus target
+ * (design.md §2). `1` the main army; `all` everybody; `2`..`9` a party; a type id, every unit of
+ * the type; `<type>:<n>`, n units of it (a new party — the only way a worker is named); `hurt`,
+ * the units under half their life (a new party). See exec.ts `resolveWho`.
+ */
+export type Who = string;
+
 export interface Intents {
   /** The economy: `auto` builds and trains by itself, `hold` only harvests (saves the bank). */
   macro?: "auto" | "hold";
-  /** "Have at least N of this type" — merged into the standing table; 0 takes a type out. */
-  want?: Record<string, number>;
-  /** Squad membership: move N units of a type into a squad, or everything (`all`), or send the
-   *  squad's units back to squad 1 (`none`). */
-  squads?: Array<{ squad: number; take: Record<string, number> | "all" | "none" }>;
-  /** Squad orders. */
-  orders?: Array<{ squad: number; verb: Verb; place?: string }>;
-  /** Focus-fire rules, one per squad; `sel` null clears it. */
-  focus?: Array<{ squad: number; sel: Selector | null }>;
-  /** A line for the player, shown on screen. */
+  /** Per type: N ≥ 1 "have at least N"; 0 "never make this" (what is queued or going up is
+   *  cancelled); `auto` drops both. */
+  want?: Record<string, number | "auto">;
+  econ?: { expand?: Econ["expand"]; tech?: Econ["tech"]; army?: Econ["army"]; mix?: Record<string, number> | "auto" };
+  /** Orders. */
+  orders?: Array<{ who: Who; verb: Verb; place?: string }>;
+  /** Focus-fire rules; `sel` null clears it. */
+  focus?: Array<{ who: Who; sel: Selector | null }>;
+  /** Spell rules: every unit of `type` casts `code` on what `sel` picks, whenever it can
+   *  (`sel` null for a spell with no target: pressed in a fight). `off` drops the rule. */
+  cast?: Array<{ type: string; code: string; sel: Selector | null; off?: boolean }>;
+  /** A line for the player. Shown only when the reply changes nothing: what was DONE is told
+   *  by the execution engine (exec.ts `apply`). */
   say?: string;
 }
 
@@ -77,6 +105,8 @@ export interface CatalogEntry {
   food: number;
   gold: number;
   lumber: number;
+  /** The spells a unit of this type can be told to cast (`Intents.cast`). */
+  spells?: Array<{ code: string; name: string; target: "unit" | "point" | "none" }>;
 }
 
 export interface UnitView {
@@ -100,8 +130,9 @@ export interface AgentState {
   wood: number;
   food: [used: number, cap: number];
   hero: (UnitView & { lvl: number; mp: number; maxMp: number; alive: boolean }) | null;
-  /** Our fighting units — everything but the hero, the workers and the buildings. */
-  army: Array<UnitView & { sq: number }>;
+  /** Our fighting units — everything but the hero, the workers and the buildings — and the
+   *  workers the player sent somewhere. `g` is the group: "1", a party's number, or a type id. */
+  army: Array<UnitView & { g: string }>;
   peons: { total: number; gold: number; wood: number; build: number; idle: number };
   /** Our buildings by type: how many stand, and how many of them are finished. */
   bld: Array<{ type: string; n: number; done: number }>;
@@ -121,9 +152,16 @@ export interface AgentState {
   want: Record<string, number>;
   /** The requests in `want` that cannot be started yet, each with the type ids it requires. */
   wantBlocked: Record<string, string[]>;
-  /** `sentHome`: the execution engine pulled this squad home hurt from a harass; its standing
+  /** `sentHome`: the execution engine pulled this group home hurt from a harass; its standing
    *  order is that retreat until the player gives it another. */
-  squads: Array<{ squad: number; n: number; verb: Verb; place: string; focus: Selector | null; sentHome: boolean }>;
+  groups: Array<{ id: string; n: number; verb: Verb; place: string; focus: Selector | null; sentHome: boolean }>;
+  econ: Econ;
+  /** Types the player said never to make. */
+  ban: string[];
+  /** The player's spell rules. */
+  casts: Array<{ type: string; code: string; sel: Selector | null }>;
+  /** Decisions proposed to the player that go ahead in `left` game seconds unless refused. */
+  proposals: Array<{ key: string; left: number }>;
   /** What the player typed since the last `state`. */
   said: Array<{ t: number; text: string }>;
 }
@@ -137,6 +175,8 @@ export interface Hello {
   places: Place[];
   /** Every type id the state can mention, with its name in the install's language. */
   catalog: Record<string, CatalogEntry>;
+  /** What the enemy's races make, by name (exec.ts `foes`). */
+  foes?: Record<string, { name: string; kind: CatalogEntry["kind"] }>;
 }
 
 export type ToPage =
@@ -150,7 +190,7 @@ export type ToPage =
 export type ToEngine =
   | Hello
   | { t: "state"; id: number; state: AgentState }
-  | { t: "ack"; id: number; applied: string[]; rejected: string[] };
+  | { t: "ack"; id: number; applied: string[]; rejected: string[]; told: string[] };
 
 /** Where the agent_engine listens unless the page is told otherwise. Loopback only. */
 export const DEFAULT_AGENT_URL = "ws://127.0.0.1:8765";
