@@ -3625,7 +3625,10 @@ export class GameHud {
    *  default only on the dev server with `?dev` on the URL. Shown when both this and
    *  `cheatsAllowed` hold. */
   private devTools: DevToolsDrawer | null = null;
-  private devToolsOn = import.meta.env.DEV && new URLSearchParams(location.search).has("dev");
+  // `?devtools=0` keeps a dev boot's drawer shut (the agent's launch.sh, which needs `?dev` only
+  // for the install it serves); the chat's `/dev` still opens it.
+  private devToolsOn = import.meta.env.DEV && new URLSearchParams(location.search).has("dev")
+    && new URLSearchParams(location.search).get("devtools") !== "0";
   /** The match clock under the medallion, for a player (a watcher's is the observer HUD's). */
   private matchClock: HTMLDivElement | null = null;
   private autoCamBox: { root: HTMLElement; box: HTMLElement; check: HTMLElement; paint: (pressed: boolean) => void } | null = null;
