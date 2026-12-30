@@ -5784,6 +5784,13 @@ export class MapViewerScene {
 
   /** The WC3 agent's (src/agent/): stand the adjutant's body on the map — one unit of the
    *  player's own, made the way every other unit is. Answers its sim id, or null. */
+  /** Dress `typeId` for this match only (the registry's per-map overlay, cleared on map change):
+   *  how the Agent's body takes our own model and name while keeping every number of its type. */
+  agentLook(typeId: string, look: Partial<UnitDef>): void {
+    const base = this.registry.get(typeId);
+    if (base) this.registry.setCustom(typeId, { ...base, ...look, id: typeId });
+  }
+
   async agentSpawn(typeId: string, x: number, y: number, owner: number): Promise<number | null> {
     const def = this.registry.get(typeId);
     return def && this.rts ? this.spawnUnit(def, x, y, owner, this.teamOf(owner)) : null;

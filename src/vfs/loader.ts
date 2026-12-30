@@ -11,6 +11,7 @@ import { EditionDataSource } from "./edition";
 import { PatchDataSource } from "./patch";
 import { DerivedArtDataSource } from "./derivedArt";
 import { FallbackArtDataSource } from "./fallbackArt";
+import { AgentArtDataSource } from "./agentArt";
 import { mpqEraBuild, NormalizeDataSource } from "./normalize";
 import { hasNormalization, loadNormalization } from "../patches/normalize";
 
@@ -88,7 +89,7 @@ export async function loadProfile(
     const normalized: DataSource = edits ? new NormalizeDataSource(mpq, edits, build) : mpq;
     // …and our own remakes of the art this build lacks, UNDER everything that derives art, so a
     // drawn file is found before a stand-in is computed (src/vfs/fallbackArt.ts).
-    const store = await FallbackArtDataSource.over(normalized);
+    const store = await AgentArtDataSource.over(await FallbackArtDataSource.over(normalized));
     const vfs = new DerivedArtDataSource(new EditionDataSource(new PatchDataSource(store)));
     onProgress?.("Preparing icons…");
     vfs.prepare();
@@ -107,7 +108,7 @@ export async function loadProfile(
     const version = buildInfoVersion(install.casc.buildInfo);
     const build = version?.split(".").slice(0, 3).join(".") ?? "";
     const edits = hasNormalization(build) ? await loadNormalization(build) : null;
-    const store = await FallbackArtDataSource.over(edits ? new NormalizeDataSource(casc, edits, version ?? "") : casc);
+    const store = await AgentArtDataSource.over(await FallbackArtDataSource.over(edits ? new NormalizeDataSource(casc, edits, version ?? "") : casc));
     // …and the game's later patches UNDER the edition overlay, so they reach the live melee
     // tables alone (src/vfs/patch.ts, docs/patches.md): the patches are stated against 1.30.4,
     // which any other store has just been turned into.

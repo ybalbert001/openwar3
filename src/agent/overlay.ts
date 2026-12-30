@@ -83,14 +83,14 @@ export class AgentOverlay {
     this.intents = el("div", "color:#bcd;font-size:12px");
     this.thinking = el("div", "color:#9fc3d8;font-size:12px;font-style:italic;margin-top:3px");
     this.talk = el("div", "margin-top:3px");
-    this.hint = el("div", "color:#8a8a8a;font-size:11px;margin-top:3px", "按 ` 键（数字 1 左边）对副官下令");
+    this.hint = el("div", "color:#8a8a8a;font-size:11px;margin-top:3px", "按 ` 键（数字 1 左边）对 Agent 下令");
     this.entry = el("input", [
       "display:none", "pointer-events:auto", "box-sizing:border-box", "width:100%", "margin-top:4px", "padding:4px 6px",
       "font:13px system-ui,sans-serif", "color:#fff", "background:rgba(0,0,0,.75)", "border:1px solid #c9a94a", "outline:none",
     ].join(";"));
     this.entry.type = "text";
     this.entry.maxLength = 120;
-    this.entry.placeholder = "对副官下令：回车发送，Esc 取消";
+    this.entry.placeholder = "对 Agent 下令：回车发送，Esc 取消";
     this.entry.autocomplete = "off";
     root.append(this.status, this.intents, this.thinking, this.talk, this.hint, this.entry);
     document.body.append(root);
@@ -175,8 +175,8 @@ export class AgentOverlay {
 
   setStatus(connected: boolean, summoned: boolean): void {
     this.status.textContent = !connected
-      ? "副官：未连接 agent_engine"
-      : summoned ? "副官：指挥中" : "副官：待命（选中造好的祭坛点「召唤副官」，或输入 /agent）";
+      ? "Agent：未连接 agent_engine"
+      : summoned ? "Agent：指挥中" : "Agent：待命（选中造好的祭坛点「召唤 Agent」，或输入 /agent）";
   }
 
   /** The standing intents, one line, under the status. */

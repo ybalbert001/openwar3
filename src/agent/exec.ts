@@ -17,6 +17,7 @@ import {
   type AgentState, type CatalogEntry, type Econ, type Intents, type Place, type Selector, type UnitClass, type UnitView, type Verb,
 } from "./protocol";
 import { buildPlaces } from "./places";
+import { AGENT_NAME } from "./look";
 
 // The WC3 agent's EXECUTION ENGINE (design.md §2) — OURS, nothing here is Warcraft III's.
 //
@@ -1170,13 +1171,13 @@ export class AgentDriver {
   summon(force = false): boolean {
     if (this.summoned) return true;
     if (!force && this.ai.countDone(this.table.altar) < 1) {
-      this.p.show("副官要在祭坛召唤：先造好祭坛。");
+      this.p.show("Agent 要在祭坛召唤：先造好祭坛。");
       return false;
     }
     this.summoned = true;
     this.macroT = MACRO_PERIOD;
     this.armyT = ARMY_PERIOD;
-    this.p.show("副官已就位：除英雄外的单位由我指挥。");
+    this.p.show("Agent 已就位：除英雄外的单位由我指挥。");
     // design.md §1: at the summons the adjutant asks how to play, with a recommendation; with
     // no answer the default opening is played.
     const mix = Object.entries(this.strategy.mix).sort((a, b) => b[1] - a[1]).map(([id]) => this.nameOf(id)).join("、");
@@ -1226,7 +1227,7 @@ export class AgentDriver {
       if (!u) return;
       this.adjutantId = u.id;
       u.foodFree = true;
-      u.nameOverride = "副官";
+      u.nameOverride = AGENT_NAME;
       this.world.setInvulnerable(u.id, true);
       for (const w of u.weapons) this.world.setUnitField(u.id, "weaponAttacksEnabled", 0, w.slot);
     } finally {
@@ -1243,14 +1244,14 @@ export class AgentDriver {
     // The button wears the face of the unit that will stand there.
     const icon = (this.def(this.p.adjutantType) ?? this.def(this.table.worker))?.icon ?? "";
     return {
-      name: "召唤副官", hotkey: "G", icon,
-      desc: "召唤副官：除英雄以外的所有单位交给副官指挥，你只操作英雄。不消耗资源，没有冷却。",
+      name: "召唤 Agent", hotkey: "G", icon,
+      desc: "召唤 Agent：除英雄以外的所有单位交给 Agent 指挥，你只操作英雄。不消耗资源，没有冷却。",
       disabled: (u.building?.constructionLeft ?? 0) > 0,
     };
   }
 
   /** A chat line the authority delivered. The player's own lines are instructions once the
-   *  adjutant is there; "/agent" (or "召唤副官") is the summons until the altar has a button. */
+   *  adjutant is there; "/agent" (or "召唤 Agent") is the summons until the altar has a button. */
   heard(line: ChatLine): void {
     if (line.from === this.p.player) this.told(line.text);
   }
@@ -1260,12 +1261,12 @@ export class AgentDriver {
   told(raw: string): void {
     const text = raw.trim();
     if (!text) return;
-    if (/^(\/agent|召唤副官|召唤)$/i.test(text)) {
+    if (/^(\/agent|召唤\s*agent|召唤副官|召唤)$/i.test(text)) {
       this.summon();
       return;
     }
     if (!this.summoned) {
-      this.p.show("副官还没有召唤：选中造好的祭坛，点「召唤副官」。");
+      this.p.show("Agent 还没有召唤：选中造好的祭坛，点「召唤 Agent」。");
       return;
     }
     this.p.show(text, "player");

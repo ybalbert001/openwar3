@@ -1,8 +1,10 @@
 import type { RtsController } from "../game/rts";
+import type { UnitDef } from "../data/units";
 import { AgentDriver } from "./exec";
 import { AgentLink, loopbackUrl } from "./link";
 import { AgentOverlay } from "./overlay";
 import { DEFAULT_AGENT_URL } from "./protocol";
+import { AGENT_LOOK } from "./look";
 
 // The WC3 agent's way INTO a match (design.md) — OURS. Off unless asked for:
 //
@@ -20,6 +22,7 @@ import { DEFAULT_AGENT_URL } from "./protocol";
 interface Scene {
   devSeatDriver<D extends { tick(dt: number): void }>(make: (rts: RtsController, leave: (seat: number) => void) => D): D;
   agentSpawn(typeId: string, x: number, y: number, owner: number): Promise<number | null>;
+  agentLook(typeId: string, look: Partial<UnitDef>): void;
 }
 
 /** The adjutant's body unless `?agentunit=` names another: the Orc Warlock, a neutral unit
@@ -35,7 +38,7 @@ interface Attached {
   overlay: AgentOverlay;
 }
 
-function setting(): { mode: "on" | "auto"; url: string; unit: string } | null {
+function setting(): { mode: "on" | "auto"; url: string; unit: string; look: boolean } | null {
   const q = new URLSearchParams(location.search);
   let mode: string | null = q.has("agent") ? q.get("agent") || "on" : null;
   let url: string | null = q.get("agenturl");
@@ -52,7 +55,9 @@ function setting(): { mode: "on" | "auto"; url: string; unit: string } | null {
     return null;
   }
   const unit = q.get("agentunit") ?? "";
-  return { mode: mode === "auto" ? "auto" : "on", url: safe, unit: /^[A-Za-z0-9]{4}$/.test(unit) ? unit : ADJUTANT_UNIT };
+  const named = /^[A-Za-z0-9]{4}$/.test(unit);
+  // With no `?agentunit=`, the body is the Agent's own model on the stand-in type (agent/look.ts).
+  return { mode: mode === "auto" ? "auto" : "on", url: safe, unit: named ? unit : ADJUTANT_UNIT, look: !named };
 }
 
 export function bootAgent(): void {
@@ -88,6 +93,7 @@ export function bootAgent(): void {
         // No AI host: a replay, or a match with no computer seat — nothing to attach to.
         if (!parts.host) throw new Error("no AI host");
         const sim = parts.host.world;
+        if (cfg.look) scene.agentLook(cfg.unit, AGENT_LOOK);
         // The entry box's words go where a line of chat goes (`AgentDriver.told`).
         const overlay: AgentOverlay = new AgentOverlay(() => sim.elapsed, (text) => driver.told(text));
         const driver: AgentDriver = new AgentDriver({
