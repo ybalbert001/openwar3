@@ -1944,11 +1944,14 @@ export class RtsController {
   /** What the adjutant is handed: the AI host a computer seat gets, and where each seat starts. */
   agentParts(): {
     host: PlusHost | null; localPlayer: number; starts: ReadonlyArray<{ player: number; x: number; y: number }>; seed: number;
+    /** Is this a melee map (the lobby's flag, `meleeMap`)? A custom map's script owns its hero rules. */
+    melee: boolean;
     /** The food line as the player's own resource bar shows it (`Authority.foodFor`). */
     food(player: number): { used: number; made: number };
   } {
     return {
       host: this.plusHost, localPlayer: this.localPlayer, starts: this.meleeStarts, seed: this.meleeSeed,
+      melee: this.meleeMap || this.alteredMeleeMap,
       food: (player) => this.authority.foodFor(player),
     };
   }

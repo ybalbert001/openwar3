@@ -97,7 +97,7 @@ export function bootAgent(): void {
         // The entry box's words go where a line of chat goes (`AgentDriver.told`).
         const overlay: AgentOverlay = new AgentOverlay(() => sim.elapsed, (text) => driver.told(text));
         const driver: AgentDriver = new AgentDriver({
-          host: parts.host, player: parts.localPlayer, starts: parts.starts, seed: parts.seed,
+          host: parts.host, player: parts.localPlayer, starts: parts.starts, seed: parts.seed, melee: parts.melee,
           show: (text, who) => overlay.say(text, who),
           food: () => parts.food(parts.localPlayer),
           adjutantType: cfg.unit,

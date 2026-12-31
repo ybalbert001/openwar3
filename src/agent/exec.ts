@@ -106,6 +106,8 @@ export interface DriverParts {
   player: number;
   starts: ReadonlyArray<{ player: number; x: number; y: number }>;
   seed: number;
+  /** A melee map: the one-hero rule applies. A custom map (the tower-defence map) sets its own. */
+  melee: boolean;
   /** A line for the player (the overlay): the adjutant's own, or the player's echoed back. */
   show(text: string, who?: "agent" | "player"): void;
   /** The food line as the player's resource bar shows it. Not `AiPlayer.foodUsed`, which also
@@ -231,8 +233,10 @@ export class AgentDriver {
     // heroes with (`TechState.heroLimit`, three in Blizzard.j) — the altar's card greys the
     // other heroes under it and the authority refuses them — so the cap is simply set to one.
     // Re-asserted, because the map's own melee init writes three after the match starts.
+    // Melee maps only: a custom map's script sets its own hero rules (the tower-defence map lets
+    // the player recruit a Blood Mage and an Archmage beside the Mountain King).
     const tech = this.world.tech;
-    if (tech && tech.heroLimit(this.p.player) !== 1) tech.setMaxAllowed(this.p.player, "HERO", 1);
+    if (this.p.melee && tech && tech.heroLimit(this.p.player) !== 1) tech.setMaxAllowed(this.p.player, "HERO", 1);
     return this.placesFinal;
   }
 
@@ -1282,7 +1286,8 @@ export class AgentDriver {
    */
   gate(cmd: Command): boolean {
     if (cmd.c === "train") {
-      if (this.def(cmd.unitId)?.isHero) return !this.hasHero();
+      // One hero only, on a melee map (see `ready`); a custom map's script caps its own.
+      if (this.def(cmd.unitId)?.isHero) return !this.p.melee || !this.hasHero();
       return !this.summoned;
     }
     if (!this.summoned) return true;
